@@ -28,6 +28,8 @@ export default function OfflineScreen() {
     missingOfflineCoverCount,
     backfillingCovers,
     backfillOfflineCoversNow,
+    isOfflineMode,
+    notifyOffline,
     playTrack,
     removeOffline,
     toggleLikeTrack,
@@ -105,7 +107,13 @@ export default function OfflineScreen() {
 
             {missingOfflineCoverCount > 0 && (
               <Pressable
-                onPress={() => void backfillOfflineCoversNow()}
+                onPress={() => {
+                  if (isOfflineMode) {
+                    notifyOffline('Hubungkan internet sebentar untuk menyimpan cover album offline.');
+                    return;
+                  }
+                  void backfillOfflineCoversNow();
+                }}
                 disabled={backfillingCovers}
                 style={({ pressed }) => [styles.coverSyncPill, pressed && styles.pressed]}
               >

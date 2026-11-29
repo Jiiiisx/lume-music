@@ -3,6 +3,7 @@ import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { OfflineNoticeToast } from '../src/components/OfflineNoticeToast';
 import { TrackActionSheet } from '../src/components/TrackActionSheet';
 import { PlayerProvider } from '../src/context/PlayerContext';
 import { LumeTheme } from '../src/theme';
@@ -56,6 +57,7 @@ export default function RootLayout() {
             <Stack.Screen name="remote-playlist/[id]" />
           </Stack>
           <TrackActionSheet />
+          <OfflineNoticeToast />
         </PlayerProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>

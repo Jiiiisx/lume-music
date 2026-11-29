@@ -16,8 +16,10 @@ import * as SecureStore from 'expo-secure-store';
 import { LumeCore } from '../../modules/lume-core';
 import {
   DEFAULT_PALETTE,
+  isTrackPlayableOffline,
   type DynamicPaletteDto,
   type LyricsData,
+  type NetworkConnectionType,
   type OfflineEntryDto,
   type PlayableStreamDto,
   type Playlist,
@@ -27,6 +29,7 @@ import {
 } from '../types';
 
 const KEY_DYNAMIC_THEME = 'lume_dynamic_theme_enabled';
+const KEY_MANUAL_OFFLINE = 'lume_manual_offline_mode';
 
 export interface PlaybackProgressSnapshot {
   positionMs: number;
@@ -127,6 +130,11 @@ function getSessionFile(): ExpoFile {
   return new ExpoFile(Paths.document, 'lume_session_v1.json');
 }
 
+export interface OfflineNotice {
+  id: number;
+  message: string;
+}
+
 interface PlayerContextValue {
   currentTrack: Track | null;
   currentStream: PlayableStreamDto | null;
@@ -134,6 +142,11 @@ interface PlayerContextValue {
   queueIndex: number;
   isPlaying: boolean;
   isBuffering: boolean;
+  isDeviceOffline: boolean;
+  manualOfflineMode: boolean;
+  isOfflineMode: boolean;
+  connectionType: NetworkConnectionType;
+  offlineNotice: OfflineNotice | null;
   shuffle: boolean;
   repeat: RepeatMode;
   sleepTimerMode: SleepTimerMode;
@@ -189,6 +202,9 @@ interface PlayerContextValue {
   backfillOfflineCoversNow: () => Promise<void>;
   refreshLyrics: () => Promise<void>;
   setDynamicThemeEnabled: (enabled: boolean) => Promise<void>;
+  setManualOfflineMode: (enabled: boolean) => Promise<void>;
+  notifyOffline: (message?: string) => void;
+  clearOfflineNotice: () => void;
   openTrackMenu: (track: Track, context?: TrackMenuContext) => void;
   closeTrackMenu: () => void;
   clearError: () => void;
@@ -207,6 +223,21 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const [currentStream, setCurrentStream] = useState<PlayableStreamDto | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [isDeviceOffline, setIsDeviceOffline] = useState<boolean>(() => {
+    const snap = LumeCore.getNetworkStatus();
+    return Boolean(snap.ready && snap.isOffline);
+  });
+  const [connectionType, setConnectionType] = useState<NetworkConnectionType>(() => {
+    const snap = LumeCore.getNetworkStatus();
+    return snap.connectionType ?? 'unknown';
+  });
+  const [manualOfflineMode, setManualOfflineModeState] = useState(false);
+  const [offlineNotice, setOfflineNotice] = useState<OfflineNotice | null>(null);
+  const offlineNoticeSeqRef = useRef(0);
+  const offlineNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isOfflineMode = isDeviceOffline || manualOfflineMode;
+  const isOfflineModeRef = useRef(isOfflineMode);
+  isOfflineModeRef.current = isOfflineMode;
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState<RepeatMode>('all');
   const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off');
@@ -294,6 +325,39 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     () => new Set(offlineEntries.map((item) => item.track.uid)),
     [offlineEntries]
   );
+  const offlineUidsRef = useRef<Set<string>>(offlineUids);
+  offlineUidsRef.current = offlineUids;
+
+  const clearOfflineNotice = useCallback(() => {
+    if (offlineNoticeTimerRef.current) {
+      clearTimeout(offlineNoticeTimerRef.current);
+      offlineNoticeTimerRef.current = null;
+    }
+    setOfflineNotice(null);
+  }, []);
+
+  const notifyOffline = useCallback((message?: string) => {
+    const nextId = ++offlineNoticeSeqRef.current;
+    const text =
+      message?.trim() ||
+      'Lagu atau fitur ini membutuhkan koneksi internet. Putar lagu yang sudah diunduh di tab Offline.';
+    setOfflineNotice({ id: nextId, message: text });
+    if (offlineNoticeTimerRef.current) {
+      clearTimeout(offlineNoticeTimerRef.current);
+    }
+    offlineNoticeTimerRef.current = setTimeout(() => {
+      setOfflineNotice((cur) => (cur?.id === nextId ? null : cur));
+      offlineNoticeTimerRef.current = null;
+    }, 3400);
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
+  }, []);
+
+  const setManualOfflineMode = useCallback(async (enabled: boolean) => {
+    setManualOfflineModeState(enabled);
+    isOfflineModeRef.current = enabled || isDeviceOffline;
+    await SecureStore.setItemAsync(KEY_MANUAL_OFFLINE, enabled ? '1' : '0').catch(() => {});
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }, [isDeviceOffline]);
 
   const updateDynamicPalette = useCallback(async (artworkRef: string | null) => {
     if (!dynamicThemeEnabledRef.current || !artworkRef || !LumeCore.isAvailable()) {
@@ -430,6 +494,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       forceRematch = false,
       initialSeekMs = 0
     ) => {
+      if (isOfflineModeRef.current && !isTrackPlayableOffline(track, offlineUidsRef.current)) {
+        notifyOffline(
+          `"${track.title}" belum diunduh offline. Hubungkan internet atau pilih lagu bertanda centang hijau.`
+        );
+        return;
+      }
+
       const gen = ++loadGenRef.current;
       finishedHandledForGenRef.current = -1;
       prefetchedForGenRef.current = -1;
@@ -458,6 +529,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
       // Non-blocking Spotify oEmbed artwork fetch for CSV/URL imported tracks missing album art.
       if (
+        !isOfflineModeRef.current &&
         LumeCore.isAvailable() &&
         'Spotify' in track.source &&
         (!track.artwork_ref ||
@@ -585,7 +657,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         );
       }
     },
-    [persistSessionNow, updateDynamicPalette]
+    [notifyOffline, persistSessionNow, updateDynamicPalette]
   );
 
   const cancelSleepTimer = useCallback(() => {
@@ -639,13 +711,33 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      let nextIdx = currentIdx + 1;
-      if (nextIdx >= list.length) {
+      const offlineOnly = isOfflineModeRef.current;
+      const canPlayTrack = (t: Track | undefined) =>
+        Boolean(t && (!offlineOnly || isTrackPlayableOffline(t, offlineUidsRef.current)));
+
+      let nextIdx = -1;
+      for (let i = currentIdx + 1; i < list.length; i++) {
+        if (canPlayTrack(list[i])) {
+          nextIdx = i;
+          break;
+        }
+      }
+
+      if (nextIdx === -1) {
         if (repeatRef.current === 'all' || (!isAutoFinish && list.length > 1)) {
           if (shuffleRef.current && list.length > 1) {
-            const reshuffled = fisherYatesShuffle(
-              originalQueueRef.current.length > 0 ? originalQueueRef.current : list
-            );
+            const basePool = originalQueueRef.current.length > 0 ? originalQueueRef.current : list;
+            const playablePool = offlineOnly
+              ? basePool.filter((t) => isTrackPlayableOffline(t, offlineUidsRef.current))
+              : basePool;
+            if (playablePool.length === 0) {
+              playerRef.current?.pause();
+              if (offlineOnly) {
+                notifyOffline('Tidak ada lagu offline lain di antrean.');
+              }
+              return;
+            }
+            const reshuffled = fisherYatesShuffle(playablePool);
             // Avoid immediately repeating the exact song that just finished.
             if (reshuffled.length > 1 && reshuffled[0].uid === list[currentIdx]?.uid) {
               [reshuffled[0], reshuffled[1]] = [reshuffled[1], reshuffled[0]];
@@ -653,16 +745,26 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             await loadTrackInternal(reshuffled[0], reshuffled, 0);
             return;
           }
-          nextIdx = 0;
-        } else {
-          playerRef.current?.pause();
-          return;
+          for (let i = 0; i <= Math.min(currentIdx, list.length - 1); i++) {
+            if (canPlayTrack(list[i]) && (i !== currentIdx || repeatRef.current === 'all')) {
+              nextIdx = i;
+              break;
+            }
+          }
         }
+      }
+
+      if (nextIdx === -1) {
+        playerRef.current?.pause();
+        if (offlineOnly) {
+          notifyOffline('Tidak ada lagu offline lain di antrean.');
+        }
+        return;
       }
 
       await loadTrackInternal(list[nextIdx], undefined, nextIdx);
     },
-    [cancelSleepTimer, loadTrackInternal]
+    [cancelSleepTimer, loadTrackInternal, notifyOffline]
   );
 
   const nextTrack = useCallback(async () => {
@@ -680,9 +782,28 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
 
     const currentIdx = queueIndexRef.current;
-    const prevIdx = currentIdx <= 0 ? list.length - 1 : currentIdx - 1;
+    const offlineOnly = isOfflineModeRef.current;
+    const canPlayTrack = (t: Track | undefined) =>
+      Boolean(t && (!offlineOnly || isTrackPlayableOffline(t, offlineUidsRef.current)));
+
+    let prevIdx = -1;
+    for (let offset = 1; offset <= list.length; offset++) {
+      const candidate = (currentIdx - offset + list.length) % list.length;
+      if (canPlayTrack(list[candidate])) {
+        prevIdx = candidate;
+        break;
+      }
+    }
+
+    if (prevIdx === -1) {
+      if (offlineOnly) {
+        notifyOffline('Tidak ada lagu offline sebelumnya di antrean.');
+      }
+      return;
+    }
+
     await loadTrackInternal(list[prevIdx], undefined, prevIdx);
-  }, [loadTrackInternal]);
+  }, [loadTrackInternal, notifyOffline]);
 
   // Initialize native iOS AVAudioSession + persistent AudioPlayer + Lock Screen Remote Commands.
   useEffect(() => {
@@ -696,6 +817,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
       })
       .catch(() => {});
+
+    SecureStore.getItemAsync(KEY_MANUAL_OFFLINE)
+      .then((val) => {
+        if (mounted && val === '1') {
+          setManualOfflineModeState(true);
+          isOfflineModeRef.current = true;
+        }
+      })
+      .catch(() => {});
+
+    const unsubNetwork = LumeCore.subscribeNetworkStatus((status) => {
+      if (!mounted) return;
+      const offline = Boolean(status.isOffline);
+      setIsDeviceOffline(offline);
+      setConnectionType(status.connectionType ?? 'unknown');
+    });
 
     setAudioModeAsync({
       playsInSilentMode: true,
@@ -756,6 +893,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       const prefetchThreshold =
         effectiveDur > 0 ? Math.min(PREFETCH_MIN_PLAYED_MS, effectiveDur * 0.25) : PREFETCH_MIN_PLAYED_MS;
       if (
+        !isOfflineModeRef.current &&
         status.playing &&
         clampedPos >= prefetchThreshold &&
         prefetchedForGenRef.current !== loadGenRef.current &&
@@ -826,7 +964,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
     // Gently backfill missing on-disk covers for previously downloaded offline songs when online.
     const backfillTimer = setTimeout(() => {
-      if (mounted && missingOfflineCoverCountRef.current > 0) {
+      if (mounted && !isOfflineModeRef.current && missingOfflineCoverCountRef.current > 0) {
         void backfillOfflineCoversNow();
       }
     }, 1500);
@@ -883,7 +1021,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'background' || state === 'inactive') {
         persistSessionNow();
-      } else if (state === 'active' && missingOfflineCoverCountRef.current > 0) {
+      } else if (
+        state === 'active' &&
+        !isOfflineModeRef.current &&
+        missingOfflineCoverCountRef.current > 0
+      ) {
         void backfillOfflineCoversNow();
       }
     });
@@ -891,6 +1033,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     return () => {
       mounted = false;
       clearTimeout(backfillTimer);
+      if (offlineNoticeTimerRef.current) {
+        clearTimeout(offlineNoticeTimerRef.current);
+      }
+      unsubNetwork();
       appStateSub.remove();
       statusSub.remove();
       unsubRemote();
@@ -908,6 +1054,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     refreshOfflineCache,
     updateDynamicPalette,
   ]);
+
+  // Auto-backfill missing offline covers & dismiss offline notice as soon as connectivity returns.
+  useEffect(() => {
+    if (!isOfflineMode) {
+      clearOfflineNotice();
+      if (missingOfflineCoverCountRef.current > 0) {
+        void backfillOfflineCoversNow();
+      }
+    }
+  }, [backfillOfflineCoversNow, clearOfflineNotice, isOfflineMode]);
 
   // Countdown tick for Sleep Timer (only runs when minutes timer is active).
   useEffect(() => {
@@ -929,6 +1085,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       forceRematch = false,
       overrideShuffle?: boolean
     ) => {
+      if (isOfflineModeRef.current && !isTrackPlayableOffline(track, offlineUidsRef.current)) {
+        notifyOffline(
+          `"${track.title}" belum diunduh offline. Hubungkan internet atau pilih lagu bertanda centang hijau.`
+        );
+        return;
+      }
+
       const effectiveShuffle =
         overrideShuffle !== undefined ? overrideShuffle : shuffleRef.current;
       if (overrideShuffle !== undefined && overrideShuffle !== shuffleRef.current) {
@@ -948,30 +1111,44 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         await loadTrackInternal(track, sourceList, idx, forceRematch);
       }
     },
-    [cancelSleepTimer, loadTrackInternal]
+    [loadTrackInternal, notifyOffline]
   );
 
-  const playNext = useCallback((track: Track) => {
-    setQueue((prev) => {
-      const next = prev.length === 0 ? [track] : [...prev];
-      if (prev.length > 0) {
-        const idx = Math.max(0, queueIndexRef.current);
-        next.splice(idx + 1, 0, track);
+  const playNext = useCallback(
+    (track: Track) => {
+      if (isOfflineModeRef.current && !isTrackPlayableOffline(track, offlineUidsRef.current)) {
+        notifyOffline(`"${track.title}" belum diunduh offline sehingga tidak bisa ditambahkan saat offline.`);
+        return;
       }
-      queueRef.current = next;
-      return next;
-    });
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-  }, []);
+      setQueue((prev) => {
+        const next = prev.length === 0 ? [track] : [...prev];
+        if (prev.length > 0) {
+          const idx = Math.max(0, queueIndexRef.current);
+          next.splice(idx + 1, 0, track);
+        }
+        queueRef.current = next;
+        return next;
+      });
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    },
+    [notifyOffline]
+  );
 
-  const addToQueue = useCallback((track: Track) => {
-    setQueue((prev) => {
-      const next = [...prev, track];
-      queueRef.current = next;
-      return next;
-    });
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-  }, []);
+  const addToQueue = useCallback(
+    (track: Track) => {
+      if (isOfflineModeRef.current && !isTrackPlayableOffline(track, offlineUidsRef.current)) {
+        notifyOffline(`"${track.title}" belum diunduh offline sehingga tidak bisa ditambahkan saat offline.`);
+        return;
+      }
+      setQueue((prev) => {
+        const next = [...prev, track];
+        queueRef.current = next;
+        return next;
+      });
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    },
+    [notifyOffline]
+  );
 
   const removeFromQueue = useCallback((index: number) => {
     setQueue((prev) => {
@@ -1025,9 +1202,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     async (index: number) => {
       const list = queueRef.current;
       if (index < 0 || index >= list.length) return;
-      await loadTrackInternal(list[index], undefined, index);
+      const target = list[index];
+      if (isOfflineModeRef.current && !isTrackPlayableOffline(target, offlineUidsRef.current)) {
+        notifyOffline(`"${target.title}" belum diunduh offline.`);
+        return;
+      }
+      await loadTrackInternal(target, undefined, index);
     },
-    [cancelSleepTimer, loadTrackInternal]
+    [loadTrackInternal, notifyOffline]
   );
 
   const clearUpcomingQueue = useCallback(() => {
@@ -1047,6 +1229,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       player.pause();
       persistSessionNow();
     } else if (!currentStreamRef.current) {
+      if (isOfflineModeRef.current && !isTrackPlayableOffline(active, offlineUidsRef.current)) {
+        notifyOffline(`"${active.title}" belum diunduh offline. Pilih lagu di tab Offline.`);
+        return;
+      }
       // Cold-restored session: load stream and seek straight to saved position!
       void loadTrackInternal(
         active,
@@ -1059,7 +1245,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       player.play();
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-  }, [loadTrackInternal, persistSessionNow]);
+  }, [loadTrackInternal, notifyOffline, persistSessionNow]);
 
   const seekToMs = useCallback(async (ms: number) => {
     const player = playerRef.current;
@@ -1146,6 +1332,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const downloadOffline = useCallback(
     async (track: Track) => {
       if (downloadingUids.has(track.uid) || offlineUids.has(track.uid)) return;
+      if (isOfflineModeRef.current) {
+        notifyOffline('Hubungkan internet untuk mengunduh lagu ke penyimpanan offline.');
+        return;
+      }
       setDownloadingUids((prev) => new Set(prev).add(track.uid));
       try {
         await LumeCore.downloadTrackOffline(track);
@@ -1163,7 +1353,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         });
       }
     },
-    [downloadingUids, offlineUids, refreshOfflineCache]
+    [downloadingUids, notifyOffline, offlineUids, refreshOfflineCache]
   );
 
   const cancelBatchDownload = useCallback(() => {
@@ -1183,6 +1373,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const downloadPlaylistOffline = useCallback(
     async (playlistName: string, tracks: Track[]) => {
       if (tracks.length === 0) return;
+      if (isOfflineModeRef.current) {
+        notifyOffline('Hubungkan internet untuk mengunduh playlist ke penyimpanan offline.');
+        return;
+      }
       if (batchRunningRef.current) {
         setErrorMessage('Masih ada unduhan playlist yang berjalan. Batalkan dulu jika ingin ganti.');
         return;
@@ -1219,6 +1413,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       try {
         for (const track of tracks) {
           if (batchCancelRef.current) break;
+          if (isOfflineModeRef.current) {
+            notifyOffline(`Koneksi terputus — unduhan dijeda (${completed}/${tracks.length} tersimpan).`);
+            break;
+          }
 
           if ('Local' in track.source || alreadyOffline.has(track.uid)) {
             skipped += 1;
@@ -1330,7 +1528,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }, 5000);
       }
     },
-    [offlineUids, refreshOfflineCache]
+    [notifyOffline, offlineUids, refreshOfflineCache]
   );
 
   const removeOffline = useCallback(
@@ -1349,6 +1547,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const refreshLyrics = useCallback(async () => {
     const track = currentTrackRef.current;
     if (!track || !LumeCore.isAvailable()) return;
+    if (isOfflineModeRef.current) {
+      notifyOffline('Memuat ulang lirik membutuhkan koneksi internet.');
+      return;
+    }
     setLyricsLoading(true);
     try {
       const data = await LumeCore.fetchLyrics(track, true);
@@ -1358,7 +1560,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLyricsLoading(false);
     }
-  }, []);
+  }, [notifyOffline]);
 
   const openTrackMenu = useCallback((track: Track, context?: TrackMenuContext) => {
     setMenuTrack(track);
@@ -1378,6 +1580,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       queueIndex,
       isPlaying,
       isBuffering,
+      isDeviceOffline,
+      manualOfflineMode,
+      isOfflineMode,
+      connectionType,
+      offlineNotice,
       shuffle,
       repeat,
       sleepTimerMode,
@@ -1428,6 +1635,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       backfillOfflineCoversNow,
       refreshLyrics,
       setDynamicThemeEnabled,
+      setManualOfflineMode,
+      notifyOffline,
+      clearOfflineNotice,
       openTrackMenu,
       closeTrackMenu,
       clearError,
@@ -1439,6 +1649,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       queueIndex,
       isPlaying,
       isBuffering,
+      isDeviceOffline,
+      manualOfflineMode,
+      isOfflineMode,
+      connectionType,
+      offlineNotice,
       shuffle,
       repeat,
       sleepTimerMode,
@@ -1489,6 +1704,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       backfillOfflineCoversNow,
       refreshLyrics,
       setDynamicThemeEnabled,
+      setManualOfflineMode,
+      notifyOffline,
+      clearOfflineNotice,
       openTrackMenu,
       closeTrackMenu,
       clearError,

@@ -16,7 +16,7 @@ import { AmbientBackdrop } from '../src/components/AmbientBackdrop';
 import { ArtworkImage } from '../src/components/ArtworkImage';
 import { usePlaybackProgress, usePlayer } from '../src/context/PlayerContext';
 import { LumeTheme } from '../src/theme';
-import { formatDurationMs, trackArtistDisplay } from '../src/types';
+import { formatDurationMs, isTrackPlayableOffline, trackArtistDisplay } from '../src/types';
 
 const DrivingProgressBar = React.memo(function DrivingProgressBar() {
   const { positionMs, durationMs } = usePlaybackProgress();
@@ -46,6 +46,8 @@ export default function DrivingModeScreen() {
     queue,
     queueIndex,
     likedUids,
+    offlineUids,
+    isOfflineMode,
     isPlaying,
     isBuffering,
     shuffle,
@@ -68,10 +70,19 @@ export default function DrivingModeScreen() {
   }, []);
 
   const isLiked = currentTrack ? likedUids.has(currentTrack.uid) : false;
-  const nextUpTrack =
-    queue.length > 1
-      ? queue[queueIndex + 1] ?? (repeat === 'all' ? queue[0] : null)
-      : null;
+  const nextUpTrack = (() => {
+    if (queue.length <= 1) return null;
+    for (let offset = 1; offset < queue.length; offset++) {
+      const idx = queueIndex + offset;
+      const wrapped = idx < queue.length ? idx : repeat === 'all' ? idx - queue.length : -1;
+      if (wrapped < 0) break;
+      const cand = queue[wrapped];
+      if (!isOfflineMode || isTrackPlayableOffline(cand, offlineUids)) {
+        return cand;
+      }
+    }
+    return null;
+  })();
 
   const swipeGesture = Gesture.Pan()
     .runOnJS(true)

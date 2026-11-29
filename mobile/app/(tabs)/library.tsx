@@ -31,6 +31,7 @@ import { usePlayer } from '../../src/context/PlayerContext';
 import { LumeTheme } from '../../src/theme';
 import {
   isPlaylistEditable,
+  isTrackPlayableOffline,
   type Playlist,
   playlistOriginBadge,
   type Track,
@@ -74,12 +75,14 @@ export default function LibraryScreen() {
     playlistOfflineCounts,
     offlineUids,
     downloadingUids,
+    isOfflineMode,
     playTrack,
     downloadOffline,
     downloadPlaylistOffline,
     toggleLikeTrack,
     refreshLibraryState,
     openTrackMenu,
+    notifyOffline,
   } = usePlayer();
 
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
@@ -198,7 +201,7 @@ export default function LibraryScreen() {
   // Progressively enrich missing Spotify album artwork (Exportify CSV & public URL imports)
   // via Spotify's unauthenticated oEmbed endpoint (matching Lume Desktop), caching results in SQLite.
   useEffect(() => {
-    if (!LumeCore.isAvailable()) return;
+    if (!LumeCore.isAvailable() || isOfflineMode) return;
     if (activeView !== 'playlist' && activeView !== 'liked') return;
 
     const initialTracks = activeView === 'liked' ? likedTracks : selectedTracks;
@@ -255,13 +258,17 @@ export default function LibraryScreen() {
     return () => {
       cancelled = true;
     };
-    // Trigger once per opened playlist / liked view (avoid re-triggering on every batch state update).
+    // Trigger once per opened playlist / liked view (and resume when returning online).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeView, selectedPlaylist?.id]);
+  }, [activeView, isOfflineMode, selectedPlaylist?.id]);
 
   const handleImportUrl = async () => {
     const trimmed = importUrl.trim();
     if (!trimmed) return;
+    if (isOfflineMode) {
+      notifyOffline('Import playlist dari URL Spotify / YouTube Music membutuhkan koneksi internet.');
+      return;
+    }
     setShowImportModal(false);
     setBusyMessage('Mengimpor playlist dari URL...');
     try {
@@ -422,10 +429,18 @@ export default function LibraryScreen() {
   };
 
   const handleDownloadPlaylist = (name: string, tracks: Track[]) => {
+    if (isOfflineMode) {
+      notifyOffline('Hubungkan internet untuk mengunduh playlist ke penyimpanan offline.');
+      return;
+    }
     void downloadPlaylistOffline(name, tracks);
   };
 
   const handleDownloadPlaylistById = async (pl: Playlist) => {
+    if (isOfflineMode) {
+      notifyOffline('Hubungkan internet untuk mengunduh playlist ke penyimpanan offline.');
+      return;
+    }
     try {
       const tracks = await LumeCore.getPlaylistTracks(pl.id);
       if (tracks.length === 0) {
@@ -584,13 +599,24 @@ export default function LibraryScreen() {
 
   const playDetailAll = async (shuffled: boolean) => {
     if (flatDetailTracks.length === 0) return;
+    const playableList = isOfflineMode
+      ? flatDetailTracks.filter((t) => isTrackPlayableOffline(t, offlineUids))
+      : flatDetailTracks;
+    if (playableList.length === 0) {
+      notifyOffline('Belum ada lagu yang diunduh offline di daftar ini.');
+      return;
+    }
     const startTrack = shuffled
-      ? flatDetailTracks[Math.floor(Math.random() * flatDetailTracks.length)]
-      : flatDetailTracks[0];
-    await playTrack(startTrack, flatDetailTracks, false, shuffled);
+      ? playableList[Math.floor(Math.random() * playableList.length)]
+      : playableList[0];
+    await playTrack(startTrack, playableList, false, shuffled);
   };
 
   if (activeView !== 'main') {
+    const playableOfflineCount = flatDetailTracks.filter((t) =>
+      isTrackPlayableOffline(t, offlineUids)
+    ).length;
+    const noPlayableOffline = isOfflineMode && playableOfflineCount === 0;
     const activeTitle =
       activeView === 'liked'
         ? 'Liked Songs'
@@ -719,18 +745,29 @@ export default function LibraryScreen() {
                     </>
                   )}
 
+                  {isOfflineMode && (
+                    <View style={styles.offlineHintBar}>
+                      <Ionicons name="cloud-offline" size={14} color={LumeTheme.amber} />
+                      <Text style={styles.offlineHintText}>
+                        {playableOfflineCount > 0
+                          ? `Mode Offline • ${playableOfflineCount} dari ${flatDetailTracks.length} lagu siap diputar`
+                          : 'Mode Offline • Belum ada lagu terunduh di daftar ini'}
+                      </Text>
+                    </View>
+                  )}
+
                   {rawDetailTracks.length > 0 && (
                     <View style={styles.heroBtnRow}>
                       <Pressable
                         onPress={() => void playDetailAll(false)}
-                        style={styles.heroPlayBtn}
+                        style={[styles.heroPlayBtn, noPlayableOffline && styles.btnOfflineDim]}
                       >
                         <Ionicons name="play" size={16} color={LumeTheme.inkDark} />
                         <Text style={styles.heroPlayText}>Putar</Text>
                       </Pressable>
                       <Pressable
                         onPress={() => void playDetailAll(true)}
-                        style={styles.heroGlassBtn}
+                        style={[styles.heroGlassBtn, noPlayableOffline && styles.btnOfflineDim]}
                       >
                         <Ionicons name="shuffle" size={16} color="#FFFFFF" />
                         <Text style={styles.heroGlassText}>Acak</Text>
@@ -738,9 +775,13 @@ export default function LibraryScreen() {
                       {activeView !== 'local' && (
                         <Pressable
                           onPress={() => handleDownloadPlaylist(activeTitle, flatDetailTracks)}
-                          style={styles.heroGlassBtn}
+                          style={[styles.heroGlassBtn, isOfflineMode && styles.btnOfflineDim]}
                         >
-                          <Ionicons name="cloud-download-outline" size={16} color="#FFFFFF" />
+                          <Ionicons
+                            name={isOfflineMode ? 'cloud-offline-outline' : 'cloud-download-outline'}
+                            size={16}
+                            color={isOfflineMode ? LumeTheme.amber : '#FFFFFF'}
+                          />
                           <Text style={styles.heroGlassText}>Offline</Text>
                         </Pressable>
                       )}
@@ -981,6 +1022,15 @@ export default function LibraryScreen() {
 
           <BatchDownloadBanner />
 
+          {isOfflineMode && (
+            <View style={styles.offlineHintBar}>
+              <Ionicons name="cloud-offline" size={14} color={LumeTheme.amber} />
+              <Text style={styles.offlineHintText}>
+                Mode Offline • Lagu yang belum diunduh ditandai redup & tidak dapat diputar
+              </Text>
+            </View>
+          )}
+
           {busyMessage && (
             <View style={styles.busyRow}>
               <ActivityIndicator size="small" color="#FFFFFF" />
@@ -1162,10 +1212,14 @@ export default function LibraryScreen() {
                               void handleDownloadPlaylistById(pl);
                             }}
                             hitSlop={8}
-                            style={styles.plDownloadBtn}
+                            style={[styles.plDownloadBtn, isOfflineMode && styles.btnOfflineDim]}
                             accessibilityLabel={`Download playlist ${pl.name}`}
                           >
-                            <Ionicons name="cloud-download-outline" size={17} color="#FFFFFF" />
+                            <Ionicons
+                              name={isOfflineMode ? 'cloud-offline-outline' : 'cloud-download-outline'}
+                              size={17}
+                              color={isOfflineMode ? LumeTheme.amber : '#FFFFFF'}
+                            />
                           </Pressable>
                           <Ionicons name="chevron-forward" size={17} color={LumeTheme.textMuted} />
                         </>
@@ -1250,11 +1304,25 @@ export default function LibraryScreen() {
                 Tempel tautan Spotify / YouTube Music, atau pilih file CSV & audio dari iPhone.
               </Text>
 
-              <View style={styles.inlineForm}>
+              {isOfflineMode && (
+                <View style={styles.offlineHintBar}>
+                  <Ionicons name="cloud-offline" size={14} color={LumeTheme.amber} />
+                  <Text style={styles.offlineHintText}>
+                    Kamu sedang offline — import URL butuh internet. Import .CSV & Audio Lokal tetap bisa.
+                  </Text>
+                </View>
+              )}
+
+              <View style={[styles.inlineForm, isOfflineMode && styles.btnOfflineDim]}>
                 <TextInput
                   value={importUrl}
                   onChangeText={setImportUrl}
-                  placeholder="Tempel URL Spotify / YouTube Music..."
+                  editable={!isOfflineMode}
+                  placeholder={
+                    isOfflineMode
+                      ? 'Offline — import URL tidak tersedia'
+                      : 'Tempel URL Spotify / YouTube Music...'
+                  }
                   placeholderTextColor={LumeTheme.textMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -1968,5 +2036,26 @@ const styles = StyleSheet.create({
     color: LumeTheme.textSecondary,
     fontSize: 12,
     marginTop: 2,
+  },
+  offlineHintBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 12,
+    backgroundColor: 'rgba(251, 191, 36, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(251, 191, 36, 0.28)',
+  },
+  offlineHintText: {
+    flex: 1,
+    color: '#FDE68A',
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 16.5,
+  },
+  btnOfflineDim: {
+    opacity: 0.45,
   },
 });

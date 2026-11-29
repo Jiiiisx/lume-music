@@ -178,6 +178,8 @@ export default function PlayerModal() {
     downloadOffline,
     refreshLyrics,
     openTrackMenu,
+    isOfflineMode,
+    notifyOffline,
   } = usePlayer();
 
   const [showLyrics, setShowLyrics] = useState(false);
@@ -245,6 +247,10 @@ export default function PlayerModal() {
   const handleOpenArtist = async () => {
     const primaryArtist = currentTrack.artists[0]?.trim();
     if (!primaryArtist || openingArtist || !LumeCore.isAvailable()) return;
+    if (isOfflineMode) {
+      notifyOffline('Profil artis membutuhkan koneksi internet.');
+      return;
+    }
     setOpeningArtist(true);
     try {
       const found = await LumeCore.resolveArtistByName(primaryArtist);
@@ -387,16 +393,28 @@ export default function PlayerModal() {
 
             <Pressable
               onPress={() => void downloadOffline(currentTrack)}
-              style={styles.metaBtn}
+              style={[styles.metaBtn, !isOffline && isOfflineMode && { opacity: 0.45 }]}
               hitSlop={8}
             >
               {isDownloading ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
                 <Ionicons
-                  name={isOffline ? 'cloud-done' : 'cloud-download-outline'}
+                  name={
+                    isOffline
+                      ? 'cloud-done'
+                      : isOfflineMode
+                        ? 'cloud-offline-outline'
+                        : 'cloud-download-outline'
+                  }
                   size={21}
-                  color={isOffline ? LumeTheme.emerald : 'rgba(255,255,255,0.78)'}
+                  color={
+                    isOffline
+                      ? LumeTheme.emerald
+                      : isOfflineMode
+                        ? LumeTheme.amber
+                        : 'rgba(255,255,255,0.78)'
+                  }
                 />
               )}
             </Pressable>

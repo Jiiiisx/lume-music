@@ -14,6 +14,7 @@ import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
 import { ArtworkImage } from '../../src/components/ArtworkImage';
 import { BatchDownloadBanner } from '../../src/components/BatchDownloadBanner';
+import { OfflineStateCard } from '../../src/components/OfflineStateCard';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
 import { LumeTheme } from '../../src/theme';
@@ -26,6 +27,7 @@ export default function AlbumScreen() {
     currentTrack,
     offlineUids,
     downloadingUids,
+    isOfflineMode,
     playTrack,
     downloadOffline,
     downloadPlaylistOffline,
@@ -38,6 +40,10 @@ export default function AlbumScreen() {
 
   useEffect(() => {
     if (!id) return;
+    if (isOfflineMode) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     const fetcher =
@@ -48,7 +54,7 @@ export default function AlbumScreen() {
       .then(setAlbum)
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
-  }, [id, source]);
+  }, [id, isOfflineMode, source]);
 
   return (
     <AmbientBackdrop>
@@ -62,7 +68,16 @@ export default function AlbumScreen() {
 
         <BatchDownloadBanner />
 
-        {loading ? (
+        {isOfflineMode && !album ? (
+          <View style={{ paddingHorizontal: 16, paddingTop: 24 }}>
+            <OfflineStateCard
+              title="Detail album butuh internet"
+              description="Hubungkan internet untuk melihat daftar lagu album ini, atau buka koleksi offline kamu."
+              primaryLabel="Buka Lagu Offline"
+              onPrimaryPress={() => router.replace('/(tabs)/offline')}
+            />
+          </View>
+        ) : loading ? (
           <ActivityIndicator size="large" color="#FFFFFF" style={{ marginTop: 64 }} />
         ) : error || !album ? (
           <Text style={styles.error}>{error ?? 'Album tidak ditemukan.'}</Text>

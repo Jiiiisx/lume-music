@@ -7,13 +7,15 @@ import { AmbientBackdrop } from '../src/components/AmbientBackdrop';
 import { ArtworkImage } from '../src/components/ArtworkImage';
 import { usePlayer } from '../src/context/PlayerContext';
 import { LumeTheme } from '../src/theme';
-import { formatDurationMs, trackArtistDisplay } from '../src/types';
+import { formatDurationMs, isTrackPlayableOffline, trackArtistDisplay } from '../src/types';
 
 export default function QueueModal() {
   const router = useRouter();
   const {
     queue,
     queueIndex,
+    offlineUids,
+    isOfflineMode,
     shuffle,
     repeat,
     toggleShuffle,
@@ -83,10 +85,11 @@ export default function QueueModal() {
           ListEmptyComponent={<Text style={styles.empty}>Antrean masih kosong.</Text>}
           renderItem={({ item: track, index: idx }) => {
             const active = idx === queueIndex;
+            const unavailable = isOfflineMode && !isTrackPlayableOffline(track, offlineUids);
             return (
               <Pressable
                 onPress={() => void jumpToQueueIndex(idx)}
-                style={[styles.row, active && styles.activeRow]}
+                style={[styles.row, active && styles.activeRow, unavailable && styles.rowOffline]}
               >
                 <Text style={[styles.idx, active && styles.idxActive]}>
                   {active ? '▶' : String(idx + 1).padStart(2, '0')}
@@ -106,7 +109,9 @@ export default function QueueModal() {
                     {track.title}
                   </Text>
                   <Text style={styles.trackArtist} numberOfLines={1}>
-                    {trackArtistDisplay(track)} • {formatDurationMs(track.duration_ms)}
+                    {unavailable
+                      ? `Belum diunduh • ${trackArtistDisplay(track)}`
+                      : `${trackArtistDisplay(track)} • ${formatDurationMs(track.duration_ms)}`}
                   </Text>
                 </View>
                 {!active && (
@@ -293,5 +298,8 @@ const styles = StyleSheet.create({
   },
   toolDisabled: {
     opacity: 0.28,
+  },
+  rowOffline: {
+    opacity: 0.42,
   },
 });

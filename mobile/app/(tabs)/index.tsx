@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -14,10 +14,11 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
 import { ArtworkImage } from '../../src/components/ArtworkImage';
+import { OfflineStateCard } from '../../src/components/OfflineStateCard';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
 import { LumeTheme } from '../../src/theme';
-import { type Track, trackArtistDisplay } from '../../src/types';
+import { isTrackPlayableOffline, type Track, trackArtistDisplay } from '../../src/types';
 
 type ChartProvider = 'ytm' | 'spotify';
 
@@ -36,11 +37,14 @@ export default function HomeScreen() {
     offlineUids,
     downloadingUids,
     offlineEntries,
+    isOfflineMode,
+    manualOfflineMode,
     errorMessage,
     playTrack,
     downloadOffline,
     toggleLikeTrack,
     refreshLibraryState,
+    notifyOffline,
     clearError,
   } = usePlayer();
 
@@ -59,6 +63,20 @@ export default function HomeScreen() {
   const loadHome = useCallback(
     async (forceRefresh = false) => {
       if (!LumeCore.isAvailable()) return;
+      if (isOfflineMode) {
+        try {
+          const rec = await LumeCore.listRecentTracks(12);
+          setRecent(rec);
+          void refreshLibraryState();
+        } catch {
+          // Non-fatal offline.
+        } finally {
+          setLoading(false);
+          setRefreshing(false);
+        }
+        return;
+      }
+
       const now = Date.now();
       const sameParams =
         lastHomeLoadRef.current.indonesia === indonesia &&
@@ -97,7 +115,7 @@ export default function HomeScreen() {
         setRefreshing(false);
       }
     },
-    [chartProvider, charts.length, indonesia, refreshLibraryState]
+    [chartProvider, charts.length, indonesia, isOfflineMode, refreshLibraryState]
   );
 
   useFocusEffect(
@@ -105,6 +123,15 @@ export default function HomeScreen() {
       void loadHome(false);
     }, [loadHome])
   );
+
+  // Automatically load Trending Charts as soon as the device comes back online.
+  const prevOfflineRef = useRef(isOfflineMode);
+  useEffect(() => {
+    if (prevOfflineRef.current && !isOfflineMode) {
+      void loadHome(false);
+    }
+    prevOfflineRef.current = isOfflineMode;
+  }, [isOfflineMode, loadHome]);
 
   const subtitleText =
     offlineEntries.length > 0
@@ -122,6 +149,11 @@ export default function HomeScreen() {
               refreshing={refreshing}
               tintColor="#FFFFFF"
               onRefresh={() => {
+                if (isOfflineMode) {
+                  notifyOffline('Trending Charts tidak bisa diperbarui saat offline.');
+                  void loadHome(false);
+                  return;
+                }
                 setRefreshing(true);
                 void loadHome(true);
               }}
@@ -169,6 +201,29 @@ export default function HomeScreen() {
             </View>
           </View>
 
+          {isOfflineMode && (
+            <Pressable
+              onPress={() => router.push('/(tabs)/offline')}
+              style={({ pressed }) => [styles.offlineBanner, pressed && styles.pressedGlass]}
+            >
+              <View style={styles.offlineBannerIcon}>
+                <Ionicons name="cloud-offline" size={16} color={LumeTheme.amber} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.offlineBannerTitle}>
+                  {manualOfflineMode ? 'Mode Offline Manual Aktif' : 'Kamu sedang offline'}
+                </Text>
+                <Text style={styles.offlineBannerSub} numberOfLines={1}>
+                  Hanya {offlineEntries.length} lagu offline & file lokal yang bisa diputar
+                </Text>
+              </View>
+              <View style={styles.offlineBannerAction}>
+                <Text style={styles.offlineBannerActionText}>Offline</Text>
+                <Ionicons name="chevron-forward" size={13} color="#FDE68A" />
+              </View>
+            </Pressable>
+          )}
+
           {errorMessage && (
             <Pressable onPress={clearError} style={styles.errorBanner}>
               <Ionicons name="alert-circle" size={18} color={LumeTheme.rose} />
@@ -191,6 +246,8 @@ export default function HomeScreen() {
                 {recent.slice(0, 10).map((track) => {
                   const isActive = currentTrack?.uid === track.uid;
                   const isOffline = offlineUids.has(track.uid);
+                  const playableOffline = isTrackPlayableOffline(track, offlineUids);
+                  const unavailable = isOfflineMode && !playableOffline;
                   return (
                     <Pressable
                       key={track.uid}
@@ -198,6 +255,7 @@ export default function HomeScreen() {
                       style={({ pressed }) => [
                         styles.recentCard,
                         isActive && styles.recentCardActive,
+                        unavailable && styles.recentCardUnavailable,
                         pressed && styles.recentCardPressed,
                       ]}
                     >
@@ -214,6 +272,11 @@ export default function HomeScreen() {
                             <Ionicons name="checkmark-circle" size={14} color={LumeTheme.emerald} />
                           </View>
                         )}
+                        {unavailable && (
+                          <View style={styles.recentOfflineDot}>
+                            <Ionicons name="cloud-offline" size={13} color={LumeTheme.amber} />
+                          </View>
+                        )}
                         {isActive && (
                           <View style={styles.recentPlayingBadge}>
                             <Ionicons name="volume-high" size={12} color={LumeTheme.inkDark} />
@@ -224,7 +287,7 @@ export default function HomeScreen() {
                         {track.title}
                       </Text>
                       <Text style={styles.recentArtist} numberOfLines={1}>
-                        {trackArtistDisplay(track)}
+                        {unavailable ? 'Belum diunduh' : trackArtistDisplay(track)}
                       </Text>
                     </Pressable>
                   );
@@ -237,9 +300,15 @@ export default function HomeScreen() {
           <View style={styles.section}>
             <View style={styles.sectionHeader}>
               <Text style={styles.sectionTitle}>Trending Charts</Text>
-              <View style={styles.regionToggle}>
+              <View style={[styles.regionToggle, isOfflineMode && styles.controlsOffline]}>
                 <Pressable
-                  onPress={() => setIndonesia(true)}
+                  onPress={() => {
+                    if (isOfflineMode) {
+                      notifyOffline('Trending Charts membutuhkan koneksi internet.');
+                      return;
+                    }
+                    setIndonesia(true);
+                  }}
                   style={[styles.regionBtn, indonesia && styles.regionBtnActive]}
                 >
                   <Text style={[styles.regionText, indonesia && styles.regionTextActive]}>
@@ -247,7 +316,13 @@ export default function HomeScreen() {
                   </Text>
                 </Pressable>
                 <Pressable
-                  onPress={() => setIndonesia(false)}
+                  onPress={() => {
+                    if (isOfflineMode) {
+                      notifyOffline('Trending Charts membutuhkan koneksi internet.');
+                      return;
+                    }
+                    setIndonesia(false);
+                  }}
                   style={[styles.regionBtn, !indonesia && styles.regionBtnActive]}
                 >
                   <Text style={[styles.regionText, !indonesia && styles.regionTextActive]}>
@@ -257,9 +332,15 @@ export default function HomeScreen() {
               </View>
             </View>
 
-            <View style={styles.providerRow}>
+            <View style={[styles.providerRow, isOfflineMode && styles.controlsOffline]}>
               <Pressable
-                onPress={() => setChartProvider('ytm')}
+                onPress={() => {
+                  if (isOfflineMode) {
+                    notifyOffline('Trending Charts YouTube Music membutuhkan koneksi internet.');
+                    return;
+                  }
+                  setChartProvider('ytm');
+                }}
                 style={[styles.providerChip, chartProvider === 'ytm' && styles.providerChipActive]}
               >
                 <Ionicons
@@ -277,7 +358,13 @@ export default function HomeScreen() {
                 </Text>
               </Pressable>
               <Pressable
-                onPress={() => setChartProvider('spotify')}
+                onPress={() => {
+                  if (isOfflineMode) {
+                    notifyOffline('Spotify Top 50 membutuhkan koneksi internet.');
+                    return;
+                  }
+                  setChartProvider('spotify');
+                }}
                 style={[
                   styles.providerChip,
                   chartProvider === 'spotify' && styles.providerChipActive,
@@ -299,7 +386,21 @@ export default function HomeScreen() {
               </Pressable>
             </View>
 
-            {loading ? (
+            {isOfflineMode ? (
+              <View style={styles.offlineCardPad}>
+                <OfflineStateCard
+                  compact
+                  title="Trending tidak tersedia offline"
+                  description="Hubungkan internet untuk memuat Trending Charts YouTube Music & Spotify. Lagu yang sudah diunduh tetap siap diputar."
+                  primaryLabel={
+                    offlineEntries.length > 0
+                      ? `Buka ${offlineEntries.length} Lagu Offline`
+                      : 'Buka Tab Offline'
+                  }
+                  onPrimaryPress={() => router.push('/(tabs)/offline')}
+                />
+              </View>
+            ) : loading ? (
               <View style={styles.glassListBox}>
                 <ActivityIndicator
                   size="large"
@@ -582,5 +683,59 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
     lineHeight: 20,
     textAlign: 'center',
+  },
+  offlineBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginHorizontal: 16,
+    marginBottom: 16,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    borderRadius: 16,
+    backgroundColor: 'rgba(251, 191, 36, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(251, 191, 36, 0.28)',
+  },
+  offlineBannerIcon: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(251, 191, 36, 0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  offlineBannerTitle: {
+    color: '#FDE68A',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  offlineBannerSub: {
+    color: 'rgba(255, 255, 255, 0.74)',
+    fontSize: 11.8,
+    marginTop: 1,
+  },
+  offlineBannerAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: 'rgba(251, 191, 36, 0.16)',
+  },
+  offlineBannerActionText: {
+    color: '#FDE68A',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  recentCardUnavailable: {
+    opacity: 0.44,
+  },
+  controlsOffline: {
+    opacity: 0.45,
+  },
+  offlineCardPad: {
+    marginHorizontal: 14,
   },
 });

@@ -31,6 +31,12 @@ export default function SettingsModal() {
   const {
     dynamicThemeEnabled,
     setDynamicThemeEnabled,
+    isDeviceOffline,
+    manualOfflineMode,
+    isOfflineMode,
+    connectionType,
+    setManualOfflineMode,
+    notifyOffline,
     offlineEntries,
     offlineBytes,
     clearAllOffline,
@@ -61,6 +67,10 @@ export default function SettingsModal() {
   }, []);
 
   const handleConnectSpotify = async () => {
+    if (isOfflineMode) {
+      notifyOffline('Hubungkan internet untuk login ke Spotify.');
+      return;
+    }
     setBusy('Menghubungkan ke Spotify...');
     try {
       await connectSpotifyMobile(clientId);
@@ -79,6 +89,10 @@ export default function SettingsModal() {
   };
 
   const handleSyncSpotify = async () => {
+    if (isOfflineMode) {
+      notifyOffline('Hubungkan internet untuk menyinkronkan library Spotify.');
+      return;
+    }
     setBusy('Menyinkronkan Spotify...');
     try {
       const summary = await syncSpotifyNow();
@@ -127,6 +141,55 @@ export default function SettingsModal() {
               <Text style={styles.busyText}>{busy}</Text>
             </View>
           )}
+
+          <View style={styles.panel}>
+            <View style={styles.panelTitleRow}>
+              <Text style={styles.panelTitle}>Koneksi & Mode Offline</Text>
+              <View
+                style={[
+                  styles.statusBadge,
+                  isOfflineMode ? styles.statusBadgeOffline : styles.statusBadgeOnline,
+                ]}
+              >
+                <Ionicons
+                  name={isOfflineMode ? 'cloud-offline' : 'wifi'}
+                  size={12}
+                  color={isOfflineMode ? LumeTheme.amber : LumeTheme.emerald}
+                />
+                <Text
+                  style={[
+                    styles.statusBadgeText,
+                    { color: isOfflineMode ? '#FDE68A' : '#6EE7B7' },
+                  ]}
+                >
+                  {isDeviceOffline
+                    ? 'Offline (Tidak Ada Sinyal)'
+                    : manualOfflineMode
+                      ? 'Offline Manual'
+                      : connectionType === 'wifi'
+                        ? 'Online • Wi-Fi'
+                        : connectionType === 'cellular'
+                          ? 'Online • Seluler'
+                          : 'Online'}
+                </Text>
+              </View>
+            </View>
+            <View style={styles.switchRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.rowTitle}>Mode Offline Manual</Text>
+                <Text style={styles.rowDesc}>
+                  Paksa hanya memutar lagu yang sudah diunduh & nonaktifkan Trending / Explore
+                  online (hemat kuota). Deteksi Airplane Mode tetap berjalan otomatis.
+                </Text>
+              </View>
+              <Switch
+                value={manualOfflineMode}
+                onValueChange={(v) => void setManualOfflineMode(v)}
+                trackColor={{ false: 'rgba(255,255,255,0.16)', true: LumeTheme.amber }}
+                thumbColor="#FFFFFF"
+              />
+            </View>
+          </View>
 
           <View style={styles.panel}>
             <Text style={styles.panelTitle}>Tampilan (Liquid Glass)</Text>
@@ -277,6 +340,33 @@ const styles = StyleSheet.create({
   panelTitle: {
     color: '#FFFFFF',
     fontSize: 15.5,
+    fontWeight: '800',
+  },
+  panelTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  statusBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  statusBadgeOnline: {
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+    borderColor: 'rgba(16, 185, 129, 0.30)',
+  },
+  statusBadgeOffline: {
+    backgroundColor: 'rgba(251, 191, 36, 0.14)',
+    borderColor: 'rgba(251, 191, 36, 0.30)',
+  },
+  statusBadgeText: {
+    fontSize: 11,
     fontWeight: '800',
   },
   switchRow: {

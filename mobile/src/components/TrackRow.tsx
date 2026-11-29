@@ -5,6 +5,7 @@ import { usePlayer } from '../context/PlayerContext';
 import { LumeTheme } from '../theme';
 import {
   formatDurationMs,
+  isTrackPlayableOffline,
   type Track,
   trackArtistDisplay,
   trackSourceBadge,
@@ -36,25 +37,43 @@ export const TrackRow = React.memo(function TrackRow({
   onLikePress,
   onMorePress,
 }: TrackRowProps) {
-  const { likedUids, openTrackMenu } = usePlayer();
+  const { likedUids, offlineUids, isOfflineMode, openTrackMenu, notifyOffline } = usePlayer();
   const badge = trackSourceBadge(track);
   const liked = likedUids.has(track.uid);
   const rankLabel = rank !== undefined ? String(rank).padStart(2, '0') : null;
+  const locallyAvailable = Boolean(isOffline) || isTrackPlayableOffline(track, offlineUids);
+  const unavailableOffline = isOfflineMode && !locallyAvailable;
 
   return (
     <Pressable
-      onPress={onPress}
+      onPress={() => {
+        if (unavailableOffline) {
+          notifyOffline(
+            `"${track.title}" belum diunduh offline. Pilih lagu bertanda centang hijau atau hubungkan internet.`
+          );
+          return;
+        }
+        onPress();
+      }}
       style={({ pressed }) => [
         styles.row,
         isActive && styles.activeRow,
-        pressed && !isActive && styles.pressedRow,
+        pressed && !isActive && !unavailableOffline && styles.pressedRow,
       ]}
     >
       {rankLabel !== null && (
-        <Text style={[styles.rank, isActive && styles.rankActive]}>{rankLabel}</Text>
+        <Text
+          style={[
+            styles.rank,
+            isActive && styles.rankActive,
+            unavailableOffline && styles.dimmed,
+          ]}
+        >
+          {rankLabel}
+        </Text>
       )}
 
-      <View style={styles.artWrap}>
+      <View style={[styles.artWrap, unavailableOffline && styles.dimmed]}>
         <ArtworkImage
           uri={track.artwork_ref}
           style={styles.art}
@@ -69,7 +88,7 @@ export const TrackRow = React.memo(function TrackRow({
         )}
       </View>
 
-      <View style={styles.info}>
+      <View style={[styles.info, unavailableOffline && styles.dimmed]}>
         <Text style={[styles.title, isActive && styles.titleActive]} numberOfLines={1}>
           {track.title}
         </Text>
@@ -88,6 +107,9 @@ export const TrackRow = React.memo(function TrackRow({
           </View>
           {isOffline && (
             <Ionicons name="checkmark-circle" size={13} color={LumeTheme.emerald} />
+          )}
+          {unavailableOffline && (
+            <Ionicons name="cloud-offline-outline" size={12.5} color={LumeTheme.amber} />
           )}
           <Text style={styles.artist} numberOfLines={1}>
             {trackArtistDisplay(track)}
@@ -135,18 +157,22 @@ export const TrackRow = React.memo(function TrackRow({
             <Pressable
               onPress={(e) => {
                 e.stopPropagation();
+                if (isOfflineMode) {
+                  notifyOffline('Hubungkan internet untuk mengunduh lagu ke penyimpanan offline.');
+                  return;
+                }
                 onDownloadPress();
               }}
               hitSlop={6}
-              style={styles.actionBtn}
+              style={[styles.actionBtn, isOfflineMode && styles.dimmed]}
             >
               {isDownloading ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
                 <Ionicons
-                  name="cloud-download-outline"
+                  name={isOfflineMode ? 'cloud-offline-outline' : 'cloud-download-outline'}
                   size={17}
-                  color="rgba(255,255,255,0.58)"
+                  color={isOfflineMode ? LumeTheme.amber : 'rgba(255,255,255,0.58)'}
                 />
               )}
             </Pressable>
@@ -190,6 +216,9 @@ const styles = StyleSheet.create({
   },
   pressedRow: {
     backgroundColor: 'rgba(255, 255, 255, 0.06)',
+  },
+  dimmed: {
+    opacity: 0.40,
   },
   rank: {
     width: 22,

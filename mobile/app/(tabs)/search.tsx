@@ -14,6 +14,7 @@ import { useRouter } from 'expo-router';
 import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
 import { ArtworkImage } from '../../src/components/ArtworkImage';
+import { OfflineStateCard } from '../../src/components/OfflineStateCard';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
 import { ensureFreshSpotifyToken } from '../../src/services/spotifyAuth';
@@ -39,10 +40,13 @@ export default function SearchScreen() {
   const {
     currentTrack,
     offlineUids,
+    offlineEntries,
     downloadingUids,
+    isOfflineMode,
     playTrack,
     downloadOffline,
     toggleLikeTrack,
+    notifyOffline,
   } = usePlayer();
 
   const [query, setQuery] = useState('');
@@ -62,6 +66,12 @@ export default function SearchScreen() {
       const trimmed = (overrideQuery ?? query).trim();
       if (!trimmed) return;
       const activeSource = overrideSource ?? sourceFilter;
+      if (isOfflineMode && activeSource !== 'local') {
+        notifyOffline(
+          'Explore YouTube Music & Spotify membutuhkan koneksi internet. Pilih Local atau buka tab Offline.'
+        );
+        return;
+      }
       const key = `${activeSource}::${trimmed.toLowerCase()}`;
       lastExecutedKeyRef.current = key;
       const seq = ++searchSeqRef.current;
@@ -112,7 +122,7 @@ export default function SearchScreen() {
         }
       }
     },
-    [query, sourceFilter]
+    [isOfflineMode, notifyOffline, query, sourceFilter]
   );
 
   // Live debounced search matching Desktop (600ms after typing 3+ chars; Enter still searches immediately).
@@ -122,6 +132,7 @@ export default function SearchScreen() {
       lastExecutedKeyRef.current = '';
       return;
     }
+    if (isOfflineMode && sourceFilter !== 'local') return;
     if (trimmed.length < 3) return;
     const key = `${sourceFilter}::${trimmed.toLowerCase()}`;
     if (key === lastExecutedKeyRef.current) return;
@@ -130,8 +141,9 @@ export default function SearchScreen() {
       void runSearch(sourceFilter, trimmed);
     }, 600);
     return () => clearTimeout(timer);
-  }, [query, sourceFilter, runSearch]);
+  }, [isOfflineMode, query, sourceFilter, runSearch]);
 
+  const blockedOnlineExplore = isOfflineMode && sourceFilter !== 'local';
   const hasResults = tracks.length > 0 || artists.length > 0 || playlists.length > 0;
   const showSongs = categoryFilter === 'all' || categoryFilter === 'songs';
   const showArtists = categoryFilter === 'all' || categoryFilter === 'artists';
@@ -141,14 +153,40 @@ export default function SearchScreen() {
     <AmbientBackdrop>
       <SafeAreaView style={styles.container} edges={['top']}>
         <View style={styles.header}>
-          <Text style={styles.title}>Explore</Text>
-          <View style={styles.searchBar}>
-            <Ionicons name="search" size={18} color={LumeTheme.textSecondary} />
+          <View style={styles.titleRow}>
+            <Text style={styles.title}>Explore</Text>
+            {isOfflineMode && (
+              <View style={styles.offlinePill}>
+                <Ionicons name="cloud-offline" size={12} color={LumeTheme.amber} />
+                <Text style={styles.offlinePillText}>Mode Offline</Text>
+              </View>
+            )}
+          </View>
+          <View style={[styles.searchBar, blockedOnlineExplore && styles.searchBarOffline]}>
+            <Ionicons
+              name={blockedOnlineExplore ? 'cloud-offline-outline' : 'search'}
+              size={18}
+              color={blockedOnlineExplore ? LumeTheme.amber : LumeTheme.textSecondary}
+            />
             <TextInput
               value={query}
               onChangeText={setQuery}
-              onSubmitEditing={() => void runSearch()}
-              placeholder="Cari lagu, artis, atau playlist..."
+              onSubmitEditing={() => {
+                if (blockedOnlineExplore) {
+                  notifyOffline(
+                    'Explore online tidak tersedia saat offline. Ganti ke Local atau buka tab Offline.'
+                  );
+                  return;
+                }
+                void runSearch();
+              }}
+              placeholder={
+                blockedOnlineExplore
+                  ? 'Offline — pilih Local atau buka tab Offline'
+                  : sourceFilter === 'local'
+                    ? 'Cari file MP3 / M4A lokal di HP...'
+                    : 'Cari lagu, artis, atau playlist...'
+              }
               placeholderTextColor={LumeTheme.textMuted}
               returnKeyType="search"
               autoCorrect={false}
@@ -181,6 +219,7 @@ export default function SearchScreen() {
           >
             {(['all', 'youtube', 'spotify', 'local'] as SourceFilter[]).map((src) => {
               const active = sourceFilter === src;
+              const disabledOffline = isOfflineMode && src !== 'local';
               const label =
                 src === 'all'
                   ? 'All'
@@ -193,90 +232,145 @@ export default function SearchScreen() {
                 <Pressable
                   key={src}
                   onPress={() => {
+                    if (disabledOffline) {
+                      setSourceFilter(src);
+                      notifyOffline(
+                        'Pencarian YouTube Music & Spotify membutuhkan internet. Pilih Local atau buka tab Offline.'
+                      );
+                      return;
+                    }
                     setSourceFilter(src);
                     if (query.trim()) void runSearch(src);
                   }}
-                  style={[styles.chip, active && styles.chipActive]}
+                  style={[
+                    styles.chip,
+                    active && !disabledOffline && styles.chipActive,
+                    disabledOffline && styles.chipOffline,
+                  ]}
                 >
-                  <Text style={[styles.chipText, active && styles.chipTextActive]}>{label}</Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={{ flexGrow: 0 }}
-            contentContainerStyle={styles.chipRow}
-          >
-            {(['all', 'songs', 'artists', 'playlists'] as CategoryFilter[]).map((cat) => {
-              const active = categoryFilter === cat;
-              const label =
-                cat === 'all'
-                  ? 'Semua'
-                  : cat === 'songs'
-                    ? tracks.length > 0
-                      ? `Songs (${tracks.length})`
-                      : 'Songs'
-                    : cat === 'artists'
-                      ? artists.length > 0
-                        ? `Artists (${artists.length})`
-                        : 'Artists'
-                      : playlists.length > 0
-                        ? `Playlists (${playlists.length})`
-                        : 'Playlists';
-              return (
-                <Pressable
-                  key={cat}
-                  onPress={() => setCategoryFilter(cat)}
-                  style={[styles.subChip, active && styles.subChipActive]}
-                >
-                  <Text style={[styles.subChipText, active && styles.subChipTextActive]}>
+                  {disabledOffline && (
+                    <Ionicons
+                      name="cloud-offline-outline"
+                      size={12}
+                      color={LumeTheme.amber}
+                      style={{ marginRight: 4 }}
+                    />
+                  )}
+                  <Text
+                    style={[
+                      styles.chipText,
+                      active && !disabledOffline && styles.chipTextActive,
+                    ]}
+                  >
                     {label}
                   </Text>
                 </Pressable>
               );
             })}
           </ScrollView>
+
+          {!blockedOnlineExplore && (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={{ flexGrow: 0 }}
+              contentContainerStyle={styles.chipRow}
+            >
+              {(['all', 'songs', 'artists', 'playlists'] as CategoryFilter[]).map((cat) => {
+                const active = categoryFilter === cat;
+                const label =
+                  cat === 'all'
+                    ? 'Semua'
+                    : cat === 'songs'
+                      ? tracks.length > 0
+                        ? `Songs (${tracks.length})`
+                        : 'Songs'
+                      : cat === 'artists'
+                        ? artists.length > 0
+                          ? `Artists (${artists.length})`
+                          : 'Artists'
+                        : playlists.length > 0
+                          ? `Playlists (${playlists.length})`
+                          : 'Playlists';
+                return (
+                  <Pressable
+                    key={cat}
+                    onPress={() => setCategoryFilter(cat)}
+                    style={[styles.subChip, active && styles.subChipActive]}
+                  >
+                    <Text style={[styles.subChipText, active && styles.subChipTextActive]}>
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          )}
         </View>
 
-        {error && <Text style={styles.error}>{error}</Text>}
-
-        {searching ? (
-          <ActivityIndicator size="large" color="#FFFFFF" style={{ marginTop: 48 }} />
+        {blockedOnlineExplore ? (
+          <ScrollView contentContainerStyle={styles.offlineContent} showsVerticalScrollIndicator={false}>
+            <OfflineStateCard
+              title="Explore tidak tersedia offline"
+              description="Pencarian katalog YouTube Music & Spotify membutuhkan koneksi internet. Kamu tetap bisa mencari lagu yang sudah diunduh atau file lokal HP."
+              primaryLabel={
+                offlineEntries.length > 0
+                  ? `Cari di ${offlineEntries.length} Lagu Offline`
+                  : 'Buka Tab Offline'
+              }
+              onPrimaryPress={() => router.push('/(tabs)/offline')}
+              secondaryLabel="Cari File Lokal"
+              onSecondaryPress={() => setSourceFilter('local')}
+            />
+          </ScrollView>
         ) : (
-          <ScrollView contentContainerStyle={styles.listContent} showsVerticalScrollIndicator={false}>
-            {!hasResults && (
-              <View style={styles.empty}>
-                <View style={styles.emptyIconWrap}>
-                  <Ionicons name="compass-outline" size={34} color="#FFFFFF" />
-                </View>
-                <Text style={styles.emptyHeading}>Jelajahi Musik Favorit</Text>
-                <Text style={styles.emptyText}>
-                  Ketik minimal 3 huruf untuk pencarian langsung dari YouTube Music, Spotify, dan file lokal HP kamu.
-                </Text>
+          <>
+            {error && <Text style={styles.error}>{error}</Text>}
 
-                <View style={styles.promptWrap}>
-                  {QUICK_PROMPTS.map((term) => (
-                    <Pressable
-                      key={term}
-                      onPress={() => {
-                        setQuery(term);
-                        void runSearch(undefined, term);
-                      }}
-                      style={({ pressed }) => [
-                        styles.promptChip,
-                        pressed && styles.promptChipPressed,
-                      ]}
-                    >
-                      <Ionicons name="sparkles-outline" size={12} color={LumeTheme.textSecondary} />
-                      <Text style={styles.promptText}>{term}</Text>
-                    </Pressable>
-                  ))}
-                </View>
-              </View>
-            )}
+            {searching ? (
+              <ActivityIndicator size="large" color="#FFFFFF" style={{ marginTop: 48 }} />
+            ) : (
+              <ScrollView contentContainerStyle={styles.listContent} showsVerticalScrollIndicator={false}>
+                {!hasResults && (
+                  <View style={styles.empty}>
+                    <View style={styles.emptyIconWrap}>
+                      <Ionicons
+                        name={sourceFilter === 'local' ? 'folder-open-outline' : 'compass-outline'}
+                        size={34}
+                        color="#FFFFFF"
+                      />
+                    </View>
+                    <Text style={styles.emptyHeading}>
+                      {sourceFilter === 'local' ? 'Cari Audio Lokal HP' : 'Jelajahi Musik Favorit'}
+                    </Text>
+                    <Text style={styles.emptyText}>
+                      {sourceFilter === 'local'
+                        ? 'Ketik judul lagu, artis, atau album dari file MP3/M4A yang sudah diimpor ke HP.'
+                        : 'Ketik minimal 3 huruf untuk pencarian langsung dari YouTube Music, Spotify, dan file lokal HP kamu.'}
+                    </Text>
+
+                    {!isOfflineMode && sourceFilter !== 'local' && (
+                      <View style={styles.promptWrap}>
+                        {QUICK_PROMPTS.map((term) => (
+                          <Pressable
+                            key={term}
+                            onPress={() => {
+                              setQuery(term);
+                              void runSearch(undefined, term);
+                            }}
+                            style={({ pressed }) => [
+                              styles.promptChip,
+                              pressed && styles.promptChipPressed,
+                            ]}
+                          >
+                            <Ionicons name="sparkles-outline" size={12} color={LumeTheme.textSecondary} />
+                            <Text style={styles.promptText}>{term}</Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    )}
+                  </View>
+                )}
 
             {showArtists && artists.length > 0 && (
               <View style={styles.section}>
@@ -374,6 +468,8 @@ export default function SearchScreen() {
               </View>
             )}
           </ScrollView>
+            )}
+          </>
         )}
       </SafeAreaView>
     </AmbientBackdrop>
@@ -589,5 +685,41 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 12.5,
     fontWeight: '600',
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  offlinePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: 'rgba(251, 191, 36, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(251, 191, 36, 0.30)',
+  },
+  offlinePillText: {
+    color: '#FDE68A',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  searchBarOffline: {
+    opacity: 0.65,
+    borderColor: 'rgba(251, 191, 36, 0.25)',
+  },
+  chipOffline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    opacity: 0.55,
+  },
+  offlineContent: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 170,
   },
 });

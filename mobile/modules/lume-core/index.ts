@@ -7,6 +7,7 @@ import type {
   HealthCheckDto,
   LyricsData,
   MobileSpotifyAuthStartDto,
+  NetworkStatusDto,
   OfflineCoverBackfillDto,
   OfflineEntryDto,
   PlayableStreamDto,
@@ -73,9 +74,15 @@ interface NativeLumeCoreModule {
   setKeepScreenAwake(enabled: boolean): void;
   showAudioRoutePicker(): void;
   enableRemoteTrackCommands(): void;
+  getNetworkStatus(): NetworkStatusDto;
+  enableNetworkMonitor(): void;
   addListener(
     eventName: 'onRemoteNextTrack' | 'onRemotePreviousTrack',
     listener: () => void
+  ): EventSubscription;
+  addListener(
+    eventName: 'onNetworkStatusChange',
+    listener: (status: NetworkStatusDto) => void
   ): EventSubscription;
 }
 
@@ -347,6 +354,34 @@ export const LumeCore = {
 
   showAudioRoutePicker(): void {
     native?.showAudioRoutePicker();
+  },
+
+  getNetworkStatus(): NetworkStatusDto {
+    if (!native) {
+      return { isOffline: false, connectionType: 'unknown', ready: false };
+    }
+    try {
+      return native.getNetworkStatus();
+    } catch {
+      return { isOffline: false, connectionType: 'unknown', ready: false };
+    }
+  },
+
+  subscribeNetworkStatus(onChange: (status: NetworkStatusDto) => void): () => void {
+    if (!native) return () => {};
+    const sub = native.addListener('onNetworkStatusChange', onChange);
+    try {
+      const initial = native.getNetworkStatus();
+      if (initial.ready) {
+        onChange(initial);
+      }
+      native.enableNetworkMonitor();
+    } catch {
+      // Ignore on older native binaries.
+    }
+    return () => {
+      sub.remove();
+    };
   },
 
   subscribeRemoteCommands(onNext: () => void, onPrev: () => void): () => void {

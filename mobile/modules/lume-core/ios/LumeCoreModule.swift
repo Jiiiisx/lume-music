@@ -2,6 +2,7 @@ import AVKit
 import ExpoModulesCore
 import Foundation
 import MediaPlayer
+import Network
 import UIKit
 
 public class LumeCoreModule: Module {
@@ -10,6 +11,86 @@ public class LumeCoreModule: Module {
   private let workerQueue = DispatchQueue(label: "com.lumemusic.core.worker", qos: .userInitiated, attributes: .concurrent)
   private var remoteCommandsConfigured = false
   private var routePickerView: AVRoutePickerView?
+
+  private var pathMonitor: NWPathMonitor?
+  private let networkQueue = DispatchQueue(label: "com.lumemusic.core.network", qos: .utility)
+  private let networkLock = NSLock()
+  private var lastIsOffline: Bool = false
+  private var lastConnectionType: String = "unknown"
+  private var hasNetworkSnapshot: Bool = false
+
+  private func connectionType(from path: NWPath) -> String {
+    if path.status != .satisfied {
+      return "none"
+    }
+    if path.usesInterfaceType(.wifi) {
+      return "wifi"
+    }
+    if path.usesInterfaceType(.cellular) {
+      return "cellular"
+    }
+    if path.usesInterfaceType(.wiredEthernet) {
+      return "wired"
+    }
+    return "other"
+  }
+
+  private func ensureNetworkMonitorStarted() {
+    networkLock.lock()
+    if pathMonitor != nil {
+      networkLock.unlock()
+      return
+    }
+    let monitor = NWPathMonitor()
+    pathMonitor = monitor
+    networkLock.unlock()
+
+    monitor.pathUpdateHandler = { [weak self] path in
+      guard let self else { return }
+      let offline = path.status != .satisfied
+      let connType = self.connectionType(from: path)
+
+      self.networkLock.lock()
+      let changed = !self.hasNetworkSnapshot || self.lastIsOffline != offline || self.lastConnectionType != connType
+      self.lastIsOffline = offline
+      self.lastConnectionType = connType
+      self.hasNetworkSnapshot = true
+      self.networkLock.unlock()
+
+      if changed {
+        DispatchQueue.main.async { [weak self] in
+          self?.sendEvent("onNetworkStatusChange", [
+            "isOffline": offline,
+            "connectionType": connType,
+            "ready": true,
+          ])
+        }
+      }
+    }
+    monitor.start(queue: networkQueue)
+  }
+
+  private func stopNetworkMonitor() {
+    networkLock.lock()
+    let monitor = pathMonitor
+    pathMonitor = nil
+    networkLock.unlock()
+    monitor?.cancel()
+  }
+
+  private func currentNetworkSnapshot() -> [String: Any] {
+    ensureNetworkMonitorStarted()
+    networkLock.lock()
+    let offline = lastIsOffline
+    let connType = lastConnectionType
+    let ready = hasNetworkSnapshot
+    networkLock.unlock()
+    return [
+      "isOffline": offline,
+      "connectionType": connType,
+      "ready": ready,
+    ]
+  }
 
   private func getCore() throws -> LumeMobileCore {
     coreLock.lock()
@@ -80,7 +161,37 @@ public class LumeCoreModule: Module {
   public func definition() -> ModuleDefinition {
     Name("LumeCore")
 
-    Events("onRemoteNextTrack", "onRemotePreviousTrack")
+    Events("onRemoteNextTrack", "onRemotePreviousTrack", "onNetworkStatusChange")
+
+    OnCreate {
+      self.ensureNetworkMonitorStarted()
+    }
+
+    OnDestroy {
+      self.stopNetworkMonitor()
+    }
+
+    Function("getNetworkStatus") { () -> [String: Any] in
+      return self.currentNetworkSnapshot()
+    }
+
+    Function("enableNetworkMonitor") {
+      self.ensureNetworkMonitorStarted()
+      self.networkLock.lock()
+      let offline = self.lastIsOffline
+      let connType = self.lastConnectionType
+      let ready = self.hasNetworkSnapshot
+      self.networkLock.unlock()
+      if ready {
+        DispatchQueue.main.async { [weak self] in
+          self?.sendEvent("onNetworkStatusChange", [
+            "isOffline": offline,
+            "connectionType": connType,
+            "ready": true,
+          ])
+        }
+      }
+    }
 
     Function("setKeepScreenAwake") { (enabled: Bool) in
       DispatchQueue.main.async {

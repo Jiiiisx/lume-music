@@ -141,6 +141,18 @@ export interface OfflineCoverBackfillDto {
   network_failed: boolean;
 }
 
+export type NetworkConnectionType = 'wifi' | 'cellular' | 'wired' | 'other' | 'none' | 'unknown';
+
+export interface NetworkStatusDto {
+  isOffline: boolean;
+  connectionType: NetworkConnectionType;
+  ready?: boolean;
+}
+
+export function isTrackPlayableOffline(track: Track, offlineUids: Set<string>): boolean {
+  return 'Local' in track.source || offlineUids.has(track.uid);
+}
+
 export interface OfflineTrackRecord {
   track_uid: string;
   file_path: string;

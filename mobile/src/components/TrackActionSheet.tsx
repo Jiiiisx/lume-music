@@ -16,7 +16,7 @@ import { useRouter } from 'expo-router';
 import { LumeCore } from '../../modules/lume-core';
 import { usePlayer } from '../context/PlayerContext';
 import { LumeTheme } from '../theme';
-import { isPlaylistEditable, trackArtistDisplay } from '../types';
+import { isPlaylistEditable, isTrackPlayableOffline, trackArtistDisplay } from '../types';
 import { ArtworkImage } from './ArtworkImage';
 
 export function TrackActionSheet() {
@@ -28,6 +28,7 @@ export function TrackActionSheet() {
     playlists,
     likedUids,
     offlineUids,
+    isOfflineMode,
     playTrack,
     playNext,
     addToQueue,
@@ -35,6 +36,7 @@ export function TrackActionSheet() {
     downloadOffline,
     removeOffline,
     refreshLibraryState,
+    notifyOffline,
   } = usePlayer();
 
   const [mode, setMode] = useState<'actions' | 'playlist' | 'rematch'>('actions');
@@ -45,6 +47,8 @@ export function TrackActionSheet() {
 
   const isLiked = likedUids.has(menuTrack.uid);
   const isOffline = offlineUids.has(menuTrack.uid);
+  const trackUnavailableOffline =
+    isOfflineMode && !isTrackPlayableOffline(menuTrack, offlineUids);
   const isSpotify = 'Spotify' in menuTrack.source;
   const primaryArtist = menuTrack.artists[0]?.trim() ?? '';
   const editablePlaylists = playlists.filter((p) => isPlaylistEditable(p.origin));
@@ -68,6 +72,11 @@ export function TrackActionSheet() {
 
   const handleGoToArtist = async () => {
     if (!primaryArtist || resolvingArtist || !LumeCore.isAvailable()) return;
+    if (isOfflineMode) {
+      dismiss();
+      notifyOffline('Profil artis membutuhkan koneksi internet.');
+      return;
+    }
     setResolvingArtist(true);
     try {
       const found = await LumeCore.resolveArtistByName(primaryArtist);
@@ -156,25 +165,49 @@ export function TrackActionSheet() {
             {mode === 'actions' && (
               <View style={styles.list}>
                 <Pressable
-                  style={({ pressed }) => [styles.item, pressed && styles.itemPressed]}
+                  style={({ pressed }) => [
+                    styles.item,
+                    trackUnavailableOffline && styles.itemOffline,
+                    pressed && styles.itemPressed,
+                  ]}
                   onPress={() => {
                     playNext(menuTrack);
                     dismiss();
                   }}
                 >
-                  <Ionicons name="play-forward-outline" size={21} color="#FFFFFF" />
-                  <Text style={styles.itemText}>Putar Berikutnya (Play Next)</Text>
+                  <Ionicons
+                    name={trackUnavailableOffline ? 'cloud-offline-outline' : 'play-forward-outline'}
+                    size={21}
+                    color={trackUnavailableOffline ? LumeTheme.amber : '#FFFFFF'}
+                  />
+                  <Text style={styles.itemText}>
+                    {trackUnavailableOffline
+                      ? 'Putar Berikutnya (Belum Diunduh)'
+                      : 'Putar Berikutnya (Play Next)'}
+                  </Text>
                 </Pressable>
 
                 <Pressable
-                  style={({ pressed }) => [styles.item, pressed && styles.itemPressed]}
+                  style={({ pressed }) => [
+                    styles.item,
+                    trackUnavailableOffline && styles.itemOffline,
+                    pressed && styles.itemPressed,
+                  ]}
                   onPress={() => {
                     addToQueue(menuTrack);
                     dismiss();
                   }}
                 >
-                  <Ionicons name="list-outline" size={21} color="#FFFFFF" />
-                  <Text style={styles.itemText}>Tambahkan ke Antrean (Queue)</Text>
+                  <Ionicons
+                    name={trackUnavailableOffline ? 'cloud-offline-outline' : 'list-outline'}
+                    size={21}
+                    color={trackUnavailableOffline ? LumeTheme.amber : '#FFFFFF'}
+                  />
+                  <Text style={styles.itemText}>
+                    {trackUnavailableOffline
+                      ? 'Tambahkan ke Antrean (Belum Diunduh)'
+                      : 'Tambahkan ke Antrean (Queue)'}
+                  </Text>
                 </Pressable>
 
                 <Pressable
@@ -187,16 +220,24 @@ export function TrackActionSheet() {
 
                 {primaryArtist.length > 0 && (
                   <Pressable
-                    style={({ pressed }) => [styles.item, pressed && styles.itemPressed]}
+                    style={({ pressed }) => [
+                      styles.item,
+                      isOfflineMode && styles.itemOffline,
+                      pressed && styles.itemPressed,
+                    ]}
                     onPress={() => void handleGoToArtist()}
                   >
                     {resolvingArtist ? (
                       <ActivityIndicator size="small" color="#FFFFFF" />
                     ) : (
-                      <Ionicons name="person-circle-outline" size={21} color="#FFFFFF" />
+                      <Ionicons
+                        name={isOfflineMode ? 'cloud-offline-outline' : 'person-circle-outline'}
+                        size={21}
+                        color={isOfflineMode ? LumeTheme.amber : '#FFFFFF'}
+                      />
                     )}
                     <Text style={styles.itemText} numberOfLines={1}>
-                      Lihat Artis ({primaryArtist})
+                      Lihat Artis ({primaryArtist}){isOfflineMode ? ' • Offline' : ''}
                     </Text>
                   </Pressable>
                 )}
@@ -219,10 +260,16 @@ export function TrackActionSheet() {
                 </Pressable>
 
                 <Pressable
-                  style={({ pressed }) => [styles.item, pressed && styles.itemPressed]}
+                  style={({ pressed }) => [
+                    styles.item,
+                    !isOffline && isOfflineMode && styles.itemOffline,
+                    pressed && styles.itemPressed,
+                  ]}
                   onPress={async () => {
                     if (isOffline) {
                       await removeOffline(menuTrack.uid);
+                    } else if (isOfflineMode) {
+                      notifyOffline('Hubungkan internet untuk mengunduh lagu ini.');
                     } else {
                       void downloadOffline(menuTrack);
                     }
@@ -230,12 +277,28 @@ export function TrackActionSheet() {
                   }}
                 >
                   <Ionicons
-                    name={isOffline ? 'trash-outline' : 'cloud-download-outline'}
+                    name={
+                      isOffline
+                        ? 'trash-outline'
+                        : isOfflineMode
+                          ? 'cloud-offline-outline'
+                          : 'cloud-download-outline'
+                    }
                     size={21}
-                    color={isOffline ? LumeTheme.rose : LumeTheme.emerald}
+                    color={
+                      isOffline
+                        ? LumeTheme.rose
+                        : isOfflineMode
+                          ? LumeTheme.amber
+                          : LumeTheme.emerald
+                    }
                   />
                   <Text style={styles.itemText}>
-                    {isOffline ? 'Hapus File Offline' : 'Download Offline (Berkendara)'}
+                    {isOffline
+                      ? 'Hapus File Offline'
+                      : isOfflineMode
+                        ? 'Download Offline (Butuh Internet)'
+                        : 'Download Offline (Berkendara)'}
                   </Text>
                 </Pressable>
 
@@ -253,11 +316,28 @@ export function TrackActionSheet() {
 
                 {isSpotify && (
                   <Pressable
-                    style={({ pressed }) => [styles.item, pressed && styles.itemPressed]}
-                    onPress={() => setMode('rematch')}
+                    style={({ pressed }) => [
+                      styles.item,
+                      isOfflineMode && styles.itemOffline,
+                      pressed && styles.itemPressed,
+                    ]}
+                    onPress={() => {
+                      if (isOfflineMode) {
+                        dismiss();
+                        notifyOffline('Re-match YouTube Track membutuhkan koneksi internet.');
+                        return;
+                      }
+                      setMode('rematch');
+                    }}
                   >
-                    <Ionicons name="swap-horizontal-outline" size={21} color={LumeTheme.amber} />
-                    <Text style={styles.itemText}>Re-match YouTube Track</Text>
+                    <Ionicons
+                      name={isOfflineMode ? 'cloud-offline-outline' : 'swap-horizontal-outline'}
+                      size={21}
+                      color={LumeTheme.amber}
+                    />
+                    <Text style={styles.itemText}>
+                      Re-match YouTube Track{isOfflineMode ? ' • Offline' : ''}
+                    </Text>
                   </Pressable>
                 )}
               </View>
@@ -391,6 +471,9 @@ const styles = StyleSheet.create({
   },
   itemPressed: {
     backgroundColor: 'rgba(255, 255, 255, 0.09)',
+  },
+  itemOffline: {
+    opacity: 0.46,
   },
   itemText: {
     color: '#FFFFFF',

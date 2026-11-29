@@ -14,6 +14,7 @@ import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
 import { ArtworkImage } from '../../src/components/ArtworkImage';
 import { BatchDownloadBanner } from '../../src/components/BatchDownloadBanner';
+import { OfflineStateCard } from '../../src/components/OfflineStateCard';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
 import { LumeTheme } from '../../src/theme';
@@ -26,6 +27,7 @@ export default function ArtistScreen() {
     currentTrack,
     offlineUids,
     downloadingUids,
+    isOfflineMode,
     playTrack,
     downloadOffline,
     toggleLikeTrack,
@@ -37,6 +39,10 @@ export default function ArtistScreen() {
 
   useEffect(() => {
     if (!id) return;
+    if (isOfflineMode) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     const fetcher =
@@ -66,7 +72,7 @@ export default function ArtistScreen() {
       })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
-  }, [id, source]);
+  }, [id, isOfflineMode, source]);
 
   return (
     <AmbientBackdrop>
@@ -80,7 +86,16 @@ export default function ArtistScreen() {
 
         <BatchDownloadBanner />
 
-        {loading ? (
+        {isOfflineMode && !profile ? (
+          <View style={{ paddingHorizontal: 16, paddingTop: 24 }}>
+            <OfflineStateCard
+              title="Profil artis butuh internet"
+              description="Hubungkan internet untuk membuka profil artis, atau kembali untuk memutar lagu offline kamu."
+              primaryLabel="Buka Lagu Offline"
+              onPrimaryPress={() => router.replace('/(tabs)/offline')}
+            />
+          </View>
+        ) : loading ? (
           <ActivityIndicator size="large" color="#FFFFFF" style={{ marginTop: 64 }} />
         ) : error || !profile ? (
           <Text style={styles.error}>{error ?? 'Profil artis tidak ditemukan.'}</Text>

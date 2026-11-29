@@ -15,6 +15,7 @@ import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
 import { ArtworkImage } from '../../src/components/ArtworkImage';
 import { BatchDownloadBanner } from '../../src/components/BatchDownloadBanner';
+import { OfflineStateCard } from '../../src/components/OfflineStateCard';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
 import { LumeTheme } from '../../src/theme';
@@ -27,6 +28,7 @@ export default function RemotePlaylistScreen() {
     currentTrack,
     offlineUids,
     downloadingUids,
+    isOfflineMode,
     playTrack,
     downloadOffline,
     downloadPlaylistOffline,
@@ -41,6 +43,10 @@ export default function RemotePlaylistScreen() {
 
   useEffect(() => {
     if (!id) return;
+    if (isOfflineMode) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     const fetcher =
@@ -70,7 +76,7 @@ export default function RemotePlaylistScreen() {
       })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
-  }, [id, source]);
+  }, [id, isOfflineMode, source]);
 
   const handleSaveToLibrary = async () => {
     if (!detail) return;
@@ -104,7 +110,16 @@ export default function RemotePlaylistScreen() {
 
         <BatchDownloadBanner />
 
-        {loading ? (
+        {isOfflineMode && !detail ? (
+          <View style={{ paddingHorizontal: 16, paddingTop: 24 }}>
+            <OfflineStateCard
+              title="Playlist online butuh internet"
+              description="Hubungkan internet untuk membuka playlist ini, atau putar koleksi yang sudah diunduh di tab Offline."
+              primaryLabel="Buka Lagu Offline"
+              onPrimaryPress={() => router.replace('/(tabs)/offline')}
+            />
+          </View>
+        ) : loading ? (
           <ActivityIndicator size="large" color="#FFFFFF" style={{ marginTop: 64 }} />
         ) : error || !detail ? (
           <Text style={styles.error}>{error ?? 'Playlist tidak ditemukan.'}</Text>

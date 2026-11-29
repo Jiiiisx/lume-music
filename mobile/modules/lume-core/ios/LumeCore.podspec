@@ -14,7 +14,7 @@ Pod::Spec.new do |s|
   s.dependency 'ExpoModulesCore'
 
   s.vendored_frameworks = 'Frameworks/LumeFfi.xcframework'
-  s.frameworks = ['Security', 'SystemConfiguration', 'MediaPlayer', 'AVFoundation', 'AVKit', 'UIKit']
+  s.frameworks = ['Security', 'SystemConfiguration', 'Network', 'MediaPlayer', 'AVFoundation', 'AVKit', 'UIKit']
   s.libraries = ['z', 'c++']
 
   s.pod_target_xcconfig = {
