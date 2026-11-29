@@ -1,5 +1,5 @@
 import React from 'react';
-import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
 import * as Haptics from 'expo-haptics';
@@ -9,6 +9,7 @@ import Animated, { useAnimatedStyle, useSharedValue, withSpring } from 'react-na
 import { usePlaybackProgress, usePlayer } from '../context/PlayerContext';
 import { LumeTheme } from '../theme';
 import { trackArtistDisplay } from '../types';
+import { ArtworkImage } from './ArtworkImage';
 
 const MiniPlayerProgressBar = React.memo(function MiniPlayerProgressBar() {
   const { positionMs, durationMs } = usePlaybackProgress();
@@ -73,13 +74,13 @@ export const MiniPlayer = React.memo(function MiniPlayer() {
           <BlurView intensity={70} tint="dark" style={styles.blur}>
             <View style={styles.glassTint}>
               <View style={styles.row}>
-                {currentTrack.artwork_ref ? (
-                  <Image source={{ uri: currentTrack.artwork_ref }} style={styles.art} />
-                ) : (
-                  <View style={[styles.art, styles.artFallback]}>
-                    <Ionicons name="musical-notes" size={19} color="#FFFFFF" />
-                  </View>
-                )}
+                <ArtworkImage
+                  uri={currentTrack.artwork_ref}
+                  style={styles.art}
+                  iconName="musical-notes"
+                  iconSize={19}
+                  iconColor="#FFFFFF"
+                />
 
                 <View style={styles.meta}>
                   <Text style={styles.title} numberOfLines={1}>

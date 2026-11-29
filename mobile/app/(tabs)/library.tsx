@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
-  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -25,6 +24,7 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import Animated, { FadeIn, FadeInRight } from 'react-native-reanimated';
 import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
+import { ArtworkImage } from '../../src/components/ArtworkImage';
 import { BatchDownloadBanner } from '../../src/components/BatchDownloadBanner';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
@@ -61,6 +61,7 @@ const SORT_FIELDS: { field: SortField; label: string }[] = [
 function needsSpotifyArt(track: Track): boolean {
   if (!('Spotify' in track.source)) return false;
   const art = track.artwork_ref?.trim() ?? '';
+  if (art.startsWith('file://')) return false;
   return art.length === 0 || !art.includes('ab67616d');
 }
 
@@ -855,13 +856,13 @@ export default function LibraryScreen() {
                 <View style={styles.detailRowPad}>
                   <View style={styles.reorderRow}>
                     <Text style={styles.reorderRank}>{String(idx + 1).padStart(2, '0')}</Text>
-                    {track.artwork_ref ? (
-                      <Image source={{ uri: track.artwork_ref }} style={styles.reorderArt} />
-                    ) : (
-                      <View style={[styles.reorderArt, styles.reorderArtFallback]}>
-                        <Ionicons name="musical-note" size={16} color="rgba(255,255,255,0.7)" />
-                      </View>
-                    )}
+                    <ArtworkImage
+                      uri={track.artwork_ref}
+                      style={styles.reorderArt}
+                      iconName="musical-note"
+                      iconSize={16}
+                      iconColor="rgba(255,255,255,0.7)"
+                    />
                     <View style={{ flex: 1 }}>
                       <Text style={styles.reorderTitle} numberOfLines={1}>
                         {track.title}

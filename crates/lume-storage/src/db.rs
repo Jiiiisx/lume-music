@@ -1314,6 +1314,20 @@ impl Database {
         Ok(existing.map(|r| r.file_path))
     }
 
+    /// Updates only the stored `file_path` for an existing offline track record (used on iOS
+    /// when the OS relocates the app sandbox container UUID across `.ipa` updates).
+    pub fn update_offline_track_path(
+        &self,
+        track_uid: &str,
+        file_path: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE offline_tracks SET file_path = ?2 WHERE track_uid = ?1",
+            params![track_uid, file_path],
+        )?;
+        Ok(())
+    }
+
     pub fn offline_storage_total_bytes(&self) -> Result<u64, StorageError> {
         let total: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(file_size_bytes), 0) FROM offline_tracks",

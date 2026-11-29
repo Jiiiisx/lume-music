@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -13,6 +12,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
+import { ArtworkImage } from '../../src/components/ArtworkImage';
 import { BatchDownloadBanner } from '../../src/components/BatchDownloadBanner';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
@@ -69,13 +69,13 @@ export default function AlbumScreen() {
         ) : (
           <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
             <View style={styles.hero}>
-              {album.cover_url ? (
-                <Image source={{ uri: album.cover_url }} style={styles.cover} />
-              ) : (
-                <View style={[styles.cover, styles.fallback]}>
-                  <Ionicons name="disc" size={56} color="rgba(255,255,255,0.6)" />
-                </View>
-              )}
+              <ArtworkImage
+                uri={album.cover_url}
+                style={styles.cover}
+                iconName="disc"
+                iconSize={56}
+                iconColor="rgba(255,255,255,0.6)"
+              />
               <Text style={styles.title}>{album.title}</Text>
               <Text style={styles.sub}>
                 {album.artist_name}

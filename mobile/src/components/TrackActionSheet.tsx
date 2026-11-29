@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Image,
   Modal,
   Pressable,
   ScrollView,
@@ -18,6 +17,7 @@ import { LumeCore } from '../../modules/lume-core';
 import { usePlayer } from '../context/PlayerContext';
 import { LumeTheme } from '../theme';
 import { isPlaylistEditable, trackArtistDisplay } from '../types';
+import { ArtworkImage } from './ArtworkImage';
 
 export function TrackActionSheet() {
   const router = useRouter();
@@ -136,13 +136,13 @@ export function TrackActionSheet() {
             <View style={styles.handle} />
 
             <View style={styles.trackHeader}>
-              {menuTrack.artwork_ref ? (
-                <Image source={{ uri: menuTrack.artwork_ref }} style={styles.art} />
-              ) : (
-                <View style={[styles.art, styles.artFallback]}>
-                  <Ionicons name="musical-note" size={20} color="#FFFFFF" />
-                </View>
-              )}
+              <ArtworkImage
+                uri={menuTrack.artwork_ref}
+                style={styles.art}
+                iconName="musical-note"
+                iconSize={20}
+                iconColor="#FFFFFF"
+              />
               <View style={{ flex: 1 }}>
                 <Text style={styles.trackTitle} numberOfLines={1}>
                   {menuTrack.title}

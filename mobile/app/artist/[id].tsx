@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -13,6 +12,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
+import { ArtworkImage } from '../../src/components/ArtworkImage';
 import { BatchDownloadBanner } from '../../src/components/BatchDownloadBanner';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
@@ -87,13 +87,13 @@ export default function ArtistScreen() {
         ) : (
           <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
             <View style={styles.hero}>
-              {profile.avatar_url ? (
-                <Image source={{ uri: profile.avatar_url }} style={styles.avatar} />
-              ) : (
-                <View style={[styles.avatar, styles.fallback]}>
-                  <Ionicons name="person" size={44} color="rgba(255,255,255,0.65)" />
-                </View>
-              )}
+              <ArtworkImage
+                uri={profile.avatar_url}
+                style={styles.avatar}
+                iconName="person"
+                iconSize={44}
+                iconColor="rgba(255,255,255,0.65)"
+              />
               <Text style={styles.name}>{profile.name}</Text>
               {profile.subscriber_label && (
                 <Text style={styles.sub}>{profile.subscriber_label}</Text>
@@ -168,13 +168,13 @@ export default function ArtistScreen() {
                           }
                           style={styles.albumCard}
                         >
-                          {album.cover_url ? (
-                            <Image source={{ uri: album.cover_url }} style={styles.albumCover} />
-                          ) : (
-                            <View style={[styles.albumCover, styles.fallback]}>
-                              <Ionicons name="disc" size={32} color="rgba(255,255,255,0.6)" />
-                            </View>
-                          )}
+                          <ArtworkImage
+                            uri={album.cover_url}
+                            style={styles.albumCover}
+                            iconName="disc"
+                            iconSize={32}
+                            iconColor="rgba(255,255,255,0.6)"
+                          />
                           <Text style={styles.albumTitle} numberOfLines={1}>
                             {album.title}
                           </Text>

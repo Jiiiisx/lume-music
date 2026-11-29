@@ -131,6 +131,14 @@ export interface PlayableStreamDto {
   is_offline: boolean;
   source_used: PlaybackSourceUsed;
   resolved_video_id: string | null;
+  artwork_uri?: string | null;
+}
+
+export interface OfflineCoverBackfillDto {
+  cached: number;
+  remaining: number;
+  total_offline: number;
+  network_failed: boolean;
 }
 
 export interface OfflineTrackRecord {

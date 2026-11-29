@@ -71,6 +71,16 @@ pub struct PlayableStreamDto {
     pub is_offline: bool,
     pub source_used: PlaybackSourceUsed,
     pub resolved_video_id: Option<String>,
+    #[serde(default)]
+    pub artwork_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfflineCoverBackfillDto {
+    pub cached: usize,
+    pub remaining: usize,
+    pub total_offline: usize,
+    pub network_failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,12 +149,59 @@ fn sanitize_filename(uid: &str) -> String {
 }
 
 fn to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    if raw.starts_with('/') {
-        format!("file://{raw}")
-    } else {
-        format!("file:///{raw}")
+    if let Ok(url) = reqwest::Url::from_file_path(path) {
+        return url.to_string();
     }
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    for &b in raw.as_bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'/'
+            | b':' => encoded.push(b as char),
+            other => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut encoded, "%{other:02X}");
+            }
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
 }
 
 fn parse_track_json(track_json: &str) -> Result<Track, LumeFfiError> {
@@ -287,8 +344,13 @@ fn extract_ytm_playlist_id(input: &str) -> String {
 fn strip_file_scheme(uri_or_path: &str) -> PathBuf {
     let trimmed = uri_or_path.trim();
     if let Some(stripped) = trimmed.strip_prefix("file://") {
-        let decoded = stripped.replace("%20", " ");
-        PathBuf::from(decoded)
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            if let Ok(path) = parsed.to_file_path() {
+                return path;
+            }
+            return PathBuf::from(percent_decode_path(parsed.path()));
+        }
+        PathBuf::from(percent_decode_path(stripped))
     } else {
         PathBuf::from(trimmed)
     }
@@ -518,12 +580,20 @@ impl LumeMobileCore {
                     )),
                 }
             }
-            TrackSource::Local { path } => Ok((
-                to_file_uri(path),
-                PlaybackSourceUsed::LocalFile,
-                None,
-            )),
+            TrackSource::Local { path } => {
+                let resolved_path = self.resolve_existing_local_audio(path);
+                Ok((
+                    to_file_uri(&resolved_path),
+                    PlaybackSourceUsed::LocalFile,
+                    None,
+                ))
+            }
         }
+    }
+
+    fn offline_audio_path(&self, track_uid: &str) -> PathBuf {
+        self.offline_dir
+            .join(format!("{}.m4a", sanitize_filename(track_uid)))
     }
 
     fn offline_cover_path(&self, track_uid: &str) -> PathBuf {
@@ -532,39 +602,96 @@ impl LumeMobileCore {
             .join(format!("{}.jpg", sanitize_filename(track_uid)))
     }
 
-    fn resolve_track_local_art(&self, track: &mut Track) {
-        // 1. Offline tracks carry an on-disk cover copy so Airplane Mode always shows artwork.
-        let offline_cover = self.offline_cover_path(&track.uid);
-        if offline_cover.is_file() {
-            track.artwork_ref = Some(to_file_uri(&offline_cover));
-            return;
+    /// Resolves an offline audio file on disk even after iOS rotates the app's sandbox
+    /// container UUID across `.ipa` updates/reinstalls. Returns `(current_path, was_relocated)`.
+    fn resolve_existing_offline_file(
+        &self,
+        track_uid: &str,
+        stored_path: &str,
+    ) -> Option<(PathBuf, bool)> {
+        let direct = PathBuf::from(stored_path);
+        if is_non_empty_file(&direct) {
+            return Some((direct, false));
         }
+        if let Some(name) = direct.file_name() {
+            let relocated = self.offline_dir.join(name);
+            if is_non_empty_file(&relocated) {
+                return Some((relocated, true));
+            }
+        }
+        let canonical = self.offline_audio_path(track_uid);
+        if is_non_empty_file(&canonical) {
+            return Some((canonical, true));
+        }
+        None
+    }
 
-        // 2. LocalProvider stores embedded ID3/MP4 cover bytes in ArtCache keyed by `uid`.
-        // Convert non-URI ArtCache keys into a real `file://...jpg` URI for React Native `<Image>`.
-        let Some(ref art_ref) = track.artwork_ref else {
+    /// Resolves an imported local audio file even after iOS container UUID rotation.
+    fn resolve_existing_local_audio(&self, stored_path: &Path) -> PathBuf {
+        if is_non_empty_file(stored_path) {
+            return stored_path.to_path_buf();
+        }
+        if let Some(name) = stored_path.file_name() {
+            let relocated = self.local_audio_dir.join(name);
+            if is_non_empty_file(&relocated) {
+                return relocated;
+            }
+        }
+        stored_path.to_path_buf()
+    }
+
+    fn heal_relocated_offline_paths(db: &Database, offline_dir: &Path) {
+        let Ok(entries) = db.list_offline_tracks() else {
             return;
         };
-        let trimmed = art_ref.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
-            || trimmed.starts_with("file://")
+        for (track, rec) in entries {
+            let direct = PathBuf::from(&rec.file_path);
+            if is_non_empty_file(&direct) {
+                continue;
+            }
+            let by_name = direct
+                .file_name()
+                .map(|n| offline_dir.join(n))
+                .filter(|p| is_non_empty_file(p));
+            let by_uid = offline_dir.join(format!("{}.m4a", sanitize_filename(&track.uid)));
+            let healed = by_name.or_else(|| is_non_empty_file(&by_uid).then_some(by_uid));
+            if let Some(path) = healed {
+                let _ = db.update_offline_track_path(&track.uid, &path.to_string_lossy());
+            }
+        }
+    }
+
+    fn local_artwork_uri_for_track(&self, track: &Track) -> Option<String> {
+        let offline_cover = self.offline_cover_path(&track.uid);
+        if is_non_empty_file(&offline_cover) {
+            return Some(to_file_uri(&offline_cover));
+        }
+        let art_ref = track.artwork_ref.as_deref()?.trim();
+        if art_ref.is_empty()
+            || art_ref.starts_with("http://")
+            || art_ref.starts_with("https://")
+            || art_ref.starts_with("file://")
         {
-            return;
+            return None;
         }
         let local_jpg = self
             .art_cache_dir
-            .join(format!("local_{}.jpg", sanitize_filename(trimmed)));
-        if local_jpg.is_file() {
-            track.artwork_ref = Some(to_file_uri(&local_jpg));
-            return;
+            .join(format!("local_{}.jpg", sanitize_filename(art_ref)));
+        if is_non_empty_file(&local_jpg) {
+            return Some(to_file_uri(&local_jpg));
         }
         let art_cache = ArtCache::new(self.art_cache_dir.clone(), 64 * 1024 * 1024, 32);
-        if let Some(src_art) = art_cache.art_path(trimmed) {
-            if std::fs::copy(&src_art, &local_jpg).is_ok() {
-                track.artwork_ref = Some(to_file_uri(&local_jpg));
+        if let Some(src_art) = art_cache.art_path(art_ref) {
+            if std::fs::copy(&src_art, &local_jpg).is_ok() && is_non_empty_file(&local_jpg) {
+                return Some(to_file_uri(&local_jpg));
             }
+        }
+        None
+    }
+
+    fn resolve_track_local_art(&self, track: &mut Track) {
+        if let Some(local_uri) = self.local_artwork_uri_for_track(track) {
+            track.artwork_ref = Some(local_uri);
         }
     }
 
@@ -606,6 +733,7 @@ impl LumeMobileCore {
 
         let db_path = data_path.join("lume.db");
         let db = Database::open(&db_path).map_err(|e| LumeFfiError::storage(e.to_string()))?;
+        Self::heal_relocated_offline_paths(&db, &offline_dir);
 
         let ytm = YouTubeMusicProvider::new(ytm_cache, None)
             .map_err(|e| LumeFfiError::internal(e.to_string()))?;
@@ -668,6 +796,7 @@ impl LumeMobileCore {
         force_rematch: bool,
     ) -> Result<String, LumeFfiError> {
         let track = parse_track_json(&track_json)?;
+        let local_art = self.local_artwork_uri_for_track(&track);
 
         if !force_rematch {
             let offline_hit = {
@@ -679,24 +808,49 @@ impl LumeMobileCore {
                     .map_err(|e| LumeFfiError::storage(e.to_string()))?
             };
             if let Some(rec) = offline_hit {
-                let path = PathBuf::from(&rec.file_path);
-                if path.is_file() {
+                if let Some((path, relocated)) =
+                    self.resolve_existing_offline_file(&track.uid, &rec.file_path)
+                {
+                    if relocated {
+                        if let Ok(db) = self.db.lock() {
+                            let _ = db.update_offline_track_path(
+                                &track.uid,
+                                &path.to_string_lossy(),
+                            );
+                        }
+                    }
                     return to_json(&PlayableStreamDto {
                         uri: to_file_uri(&path),
                         is_offline: true,
                         source_used: PlaybackSourceUsed::LocalFile,
                         resolved_video_id: None,
+                        artwork_uri: local_art,
+                    });
+                }
+            } else {
+                // Safety net: if the offline .m4a exists in the current container even without
+                // a matching DB path, still play it cleanly offline.
+                let canonical = self.offline_audio_path(&track.uid);
+                if is_non_empty_file(&canonical) {
+                    return to_json(&PlayableStreamDto {
+                        uri: to_file_uri(&canonical),
+                        is_offline: true,
+                        source_used: PlaybackSourceUsed::LocalFile,
+                        resolved_video_id: None,
+                        artwork_uri: local_art,
                     });
                 }
             }
         }
 
         if let TrackSource::Local { path } = &track.source {
+            let resolved_path = self.resolve_existing_local_audio(path);
             return to_json(&PlayableStreamDto {
-                uri: to_file_uri(path),
+                uri: to_file_uri(&resolved_path),
                 is_offline: true,
                 source_used: PlaybackSourceUsed::LocalFile,
                 resolved_video_id: None,
+                artwork_uri: local_art,
             });
         }
 
@@ -709,6 +863,7 @@ impl LumeMobileCore {
             is_offline: false,
             source_used,
             resolved_video_id,
+            artwork_uri: local_art,
         })
     }
 
@@ -734,17 +889,21 @@ impl LumeMobileCore {
         if let Some(art_url) = track.artwork_ref.clone() {
             if art_url.starts_with("http://") || art_url.starts_with("https://") {
                 let cover_path = self.offline_cover_path(&track.uid);
-                if !cover_path.is_file() {
+                if !is_non_empty_file(&cover_path) {
                     if let Some(parent) = cover_path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
+                    let cover_tmp = cover_path.with_extension("jpg.tmp");
                     let http = self.http.clone();
                     self.runtime.block_on(async move {
                         if let Ok(resp) = http.get(&art_url).send().await {
                             if resp.status().is_success() {
                                 if let Ok(bytes) = resp.bytes().await {
-                                    if !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024 {
-                                        let _ = std::fs::write(&cover_path, &bytes);
+                                    if !bytes.is_empty()
+                                        && bytes.len() <= 5 * 1024 * 1024
+                                        && std::fs::write(&cover_tmp, &bytes).is_ok()
+                                    {
+                                        let _ = std::fs::rename(&cover_tmp, &cover_path);
                                     }
                                 }
                             }
@@ -834,10 +993,20 @@ impl LumeMobileCore {
                 .map_err(|e| LumeFfiError::storage(e.to_string()))?
         };
         if let Some(path) = removed_path {
-            let p = PathBuf::from(path);
+            let p = PathBuf::from(&path);
             if p.exists() {
-                let _ = std::fs::remove_file(p);
+                let _ = std::fs::remove_file(&p);
             }
+            if let Some(name) = p.file_name() {
+                let relocated = self.offline_dir.join(name);
+                if relocated.exists() {
+                    let _ = std::fs::remove_file(relocated);
+                }
+            }
+        }
+        let canonical = self.offline_audio_path(uid);
+        if canonical.exists() {
+            let _ = std::fs::remove_file(canonical);
         }
         let cover = self.offline_cover_path(uid);
         if cover.exists() {
@@ -897,8 +1066,9 @@ impl LumeMobileCore {
                 db.get_cached_chart(chart_key, WEEKLY_CHARTS_TTL_S)
                     .map_err(|e| LumeFfiError::storage(e.to_string()))?
             };
-            if let Some(c) = cached {
+            if let Some(mut c) = cached {
                 if c.is_fresh && !c.tracks.is_empty() {
+                    self.resolve_tracks_local_art(&mut c.tracks);
                     return to_json(&c.tracks);
                 }
             }
@@ -906,7 +1076,7 @@ impl LumeMobileCore {
 
         let cap = (limit as usize).clamp(1, 50);
         match self.runtime.block_on(self.ytm.fetch_charts(indonesia, cap)) {
-            Ok(tracks) => {
+            Ok(mut tracks) => {
                 if !tracks.is_empty() {
                     let db = self
                         .db
@@ -914,6 +1084,7 @@ impl LumeMobileCore {
                         .map_err(|_| LumeFfiError::internal("database mutex poisoned"))?;
                     let _ = db.put_cached_chart(chart_key, &tracks);
                 }
+                self.resolve_tracks_local_art(&mut tracks);
                 to_json(&tracks)
             }
             Err(err) => {
@@ -926,8 +1097,9 @@ impl LumeMobileCore {
                     db.get_cached_chart(chart_key, WEEKLY_CHARTS_TTL_S)
                         .map_err(|e| LumeFfiError::storage(e.to_string()))?
                 };
-                if let Some(c) = stale {
+                if let Some(mut c) = stale {
                     if !c.tracks.is_empty() {
+                        self.resolve_tracks_local_art(&mut c.tracks);
                         return to_json(&c.tracks);
                     }
                 }
@@ -1408,9 +1580,19 @@ impl LumeMobileCore {
             list
         };
         for (track, rec) in entries {
-            let p = PathBuf::from(rec.file_path);
+            let p = PathBuf::from(&rec.file_path);
             if p.exists() {
-                let _ = std::fs::remove_file(p);
+                let _ = std::fs::remove_file(&p);
+            }
+            if let Some(name) = p.file_name() {
+                let relocated = self.offline_dir.join(name);
+                if relocated.exists() {
+                    let _ = std::fs::remove_file(relocated);
+                }
+            }
+            let canonical = self.offline_audio_path(&track.uid);
+            if canonical.exists() {
+                let _ = std::fs::remove_file(canonical);
             }
             let cover = self.offline_cover_path(&track.uid);
             if cover.exists() {
@@ -1418,6 +1600,158 @@ impl LumeMobileCore {
             }
         }
         Ok(())
+    }
+
+    /// Backfills missing on-disk album covers (`offline/covers/<uid>.jpg`) for tracks that
+    /// were downloaded offline before on-disk cover caching was added — without re-downloading
+    /// any audio `.m4a` files. Pass `max_batch = 0` for an instant zero-network status count.
+    pub fn backfill_offline_covers_json(&self, max_batch: u32) -> Result<String, LumeFfiError> {
+        let entries = {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| LumeFfiError::internal("database mutex poisoned"))?;
+            db.list_offline_tracks()
+                .map_err(|e| LumeFfiError::storage(e.to_string()))?
+        };
+
+        let total_offline = entries.len();
+        let mut missing: Vec<Track> = Vec::new();
+        for (track, _) in entries {
+            if !is_non_empty_file(&self.offline_cover_path(&track.uid)) {
+                missing.push(track);
+            }
+        }
+
+        if max_batch == 0 || missing.is_empty() {
+            return to_json(&OfflineCoverBackfillDto {
+                cached: 0,
+                remaining: missing.len(),
+                total_offline,
+                network_failed: false,
+            });
+        }
+
+        let cap = (max_batch as usize).clamp(1, 60);
+        let batch: Vec<(Track, PathBuf)> = missing
+            .iter()
+            .take(cap)
+            .map(|t| (t.clone(), self.offline_cover_path(&t.uid)))
+            .collect();
+
+        let covers_dir = self.offline_dir.join("covers");
+        let _ = std::fs::create_dir_all(&covers_dir);
+
+        const COVER_CONCURRENCY: usize = 6;
+        let http = self.http.clone();
+        let (cached, enriched_urls, network_failed) = self.runtime.block_on(async move {
+            let mut cached_count: usize = 0;
+            let mut enriched: Vec<(String, String)> = Vec::new();
+            let mut net_fail = false;
+
+            for chunk in batch.chunks(COVER_CONCURRENCY) {
+                let mut set = tokio::task::JoinSet::new();
+                for (track, cover_path) in chunk {
+                    let client = http.clone();
+                    let track = track.clone();
+                    let cover_path = cover_path.clone();
+                    set.spawn(async move {
+                        let mut enriched_url: Option<String> = None;
+                        let mut art_url = track.artwork_ref.clone().unwrap_or_default();
+
+                        if needs_spotify_album_artwork(&track) {
+                            if let TrackSource::Spotify { id } = &track.source {
+                                if let Some(cover) =
+                                    fetch_spotify_track_oembed_cover(&client, id).await
+                                {
+                                    enriched_url = Some(cover.clone());
+                                    art_url = cover;
+                                }
+                            }
+                        }
+
+                        if !art_url.starts_with("http://") && !art_url.starts_with("https://") {
+                            return (false, enriched_url.map(|u| (track.uid, u)), false);
+                        }
+
+                        match tokio::time::timeout(
+                            Duration::from_secs(12),
+                            client.get(&art_url).send(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(resp)) if resp.status().is_success() => {
+                                if let Ok(Ok(bytes)) =
+                                    tokio::time::timeout(Duration::from_secs(12), resp.bytes())
+                                        .await
+                                {
+                                    if !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024 {
+                                        let tmp = cover_path.with_extension("jpg.tmp");
+                                        if std::fs::write(&tmp, &bytes).is_ok()
+                                            && std::fs::rename(&tmp, &cover_path).is_ok()
+                                        {
+                                            return (
+                                                true,
+                                                enriched_url.map(|u| (track.uid, u)),
+                                                false,
+                                            );
+                                        }
+                                    }
+                                }
+                                (false, enriched_url.map(|u| (track.uid, u)), false)
+                            }
+                            Ok(Ok(_)) => (false, enriched_url.map(|u| (track.uid, u)), false),
+                            Ok(Err(_)) | Err(_) => {
+                                (false, enriched_url.map(|u| (track.uid, u)), true)
+                            }
+                        }
+                    });
+                }
+
+                let mut chunk_ok = 0usize;
+                let mut chunk_net_err = 0usize;
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((saved, maybe_url, was_net_err)) = joined {
+                        if saved {
+                            cached_count += 1;
+                            chunk_ok += 1;
+                        }
+                        if let Some(pair) = maybe_url {
+                            enriched.push(pair);
+                        }
+                        if was_net_err {
+                            chunk_net_err += 1;
+                        }
+                    }
+                }
+
+                // Abort early when offline / in Airplane Mode instead of waiting on every chunk.
+                if chunk_ok == 0 && chunk_net_err > 0 {
+                    net_fail = true;
+                    break;
+                }
+            }
+
+            (cached_count, enriched, net_fail)
+        });
+
+        if !enriched_urls.is_empty() {
+            if let Ok(db) = self.db.lock() {
+                let _ = db.update_tracks_artwork_batch(&enriched_urls);
+            }
+        }
+
+        let remaining = missing
+            .iter()
+            .filter(|t| !is_non_empty_file(&self.offline_cover_path(&t.uid)))
+            .count();
+
+        to_json(&OfflineCoverBackfillDto {
+            cached,
+            remaining,
+            total_offline,
+            network_failed,
+        })
     }
 
     pub fn search_spotify_catalog_json(
@@ -1985,5 +2319,124 @@ mod tests {
             assert_eq!(std::fs::read(&out_path).unwrap(), payload);
             server.await.unwrap();
         });
+    }
+
+    #[test]
+    fn file_uri_percent_encodes_spaces_and_round_trips_application_support() {
+        let dir = TempDir::new().unwrap();
+        let nested = dir.path().join("Application Support").join("LumeMusic").join("offline");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("spotify_track_abc123.m4a");
+        std::fs::write(&file, b"audio-bytes").unwrap();
+
+        let uri = to_file_uri(&file);
+        assert!(uri.starts_with("file:///"), "expected file:/// URI, got {uri}");
+        assert!(
+            uri.contains("Application%20Support"),
+            "spaces must be RFC 3986 percent-encoded for iOS AVPlayer & Image: {uri}"
+        );
+        assert!(!uri.contains(' '), "raw spaces break Swift URL(string:): {uri}");
+
+        let round_trip = strip_file_scheme(&uri);
+        assert_eq!(round_trip, file);
+        assert!(round_trip.is_file());
+
+        // Also test POSIX-style iOS path even when running unit tests on Windows.
+        let ios_uri = to_file_uri(Path::new(
+            "/var/mobile/Containers/Data/Application/NEW-UUID/Library/Application Support/LumeMusic/offline/sp_1.m4a",
+        ));
+        assert_eq!(
+            ios_uri,
+            "file:///var/mobile/Containers/Data/Application/NEW-UUID/Library/Application%20Support/LumeMusic/offline/sp_1.m4a"
+        );
+    }
+
+    #[test]
+    fn relocated_ios_container_offline_track_heals_and_resolves_without_network() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("Application Support").join("LumeMusic");
+        let cache_dir = dir.path().join("Caches").join("LumeMusic");
+
+        let core = LumeMobileCore::new(
+            data_dir.to_string_lossy().into_owned(),
+            cache_dir.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+
+        let track = Track {
+            uid: "spotify:track:reloc12345".into(),
+            source: TrackSource::Spotify {
+                id: "reloc12345".into(),
+            },
+            title: "UNETHICAL".into(),
+            artists: vec!["Faouzia".into()],
+            album: Some("Single".into()),
+            duration_ms: 219_000,
+            artwork_ref: Some("https://i.scdn.co/image/ab67616d0000b2730000000000000001".into()),
+            is_liked: false,
+        };
+
+        // Write actual audio + cover into the CURRENT container, while DB stores an OLD iOS UUID path!
+        let real_audio = core.offline_audio_path(&track.uid);
+        std::fs::write(&real_audio, b"m4a-relocated-audio-bytes").unwrap();
+        let real_cover = core.offline_cover_path(&track.uid);
+        std::fs::create_dir_all(real_cover.parent().unwrap()).unwrap();
+        std::fs::write(&real_cover, b"jpeg-cover-bytes").unwrap();
+
+        let stale_old_ios_path = "/var/mobile/Containers/Data/Application/OLD-UUID-1111/Library/Application Support/LumeMusic/offline/spotify_track_reloc12345.m4a";
+        {
+            let db = core.db.lock().unwrap();
+            db.upsert_offline_track(&track, stale_old_ios_path, 25, "audio/mp4")
+                .unwrap();
+        }
+
+        // Resolving must NOT hit network, must heal the DB path, and must return percent-encoded file:// URIs!
+        let resolved: PlayableStreamDto = serde_json::from_str(
+            &core
+                .resolve_playable_track_json(serde_json::to_string(&track).unwrap(), false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(resolved.is_offline);
+        assert_eq!(resolved.source_used, PlaybackSourceUsed::LocalFile);
+        assert!(resolved.uri.contains("Application%20Support"));
+        assert!(!resolved.uri.contains(' '));
+        assert!(resolved
+            .artwork_uri
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Application%20Support"));
+
+        // Confirm DB record itself was healed to the current container path.
+        let healed_rec = core
+            .db
+            .lock()
+            .unwrap()
+            .get_offline_track(&track.uid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(PathBuf::from(&healed_rec.file_path), real_audio);
+
+        // Confirm backfill status reports 0 missing covers when cover file exists,
+        // and 1 missing when cover file is absent.
+        let status_ok: OfflineCoverBackfillDto =
+            serde_json::from_str(&core.backfill_offline_covers_json(0).unwrap()).unwrap();
+        assert_eq!(status_ok.total_offline, 1);
+        assert_eq!(status_ok.remaining, 0);
+
+        std::fs::remove_file(&real_cover).unwrap();
+        let status_missing: OfflineCoverBackfillDto =
+            serde_json::from_str(&core.backfill_offline_covers_json(0).unwrap()).unwrap();
+        assert_eq!(status_missing.total_offline, 1);
+        assert_eq!(status_missing.remaining, 1);
+
+        // Deleting must still remove the real audio file even if DB had a stale path.
+        {
+            let db = core.db.lock().unwrap();
+            db.update_offline_track_path(&track.uid, stale_old_ios_path)
+                .unwrap();
+        }
+        core.delete_offline_track(track.uid.clone()).unwrap();
+        assert!(!real_audio.exists());
     }
 }

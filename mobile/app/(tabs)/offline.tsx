@@ -1,5 +1,14 @@
 import React, { useMemo, useState } from 'react';
-import { Alert, FlatList, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Alert,
+  FlatList,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
@@ -16,6 +25,9 @@ export default function OfflineScreen() {
     currentTrack,
     offlineEntries,
     offlineBytes,
+    missingOfflineCoverCount,
+    backfillingCovers,
+    backfillOfflineCoversNow,
     playTrack,
     removeOffline,
     toggleLikeTrack,
@@ -89,6 +101,25 @@ export default function OfflineScreen() {
                   </Text>
                 </Pressable>
               </View>
+            )}
+
+            {missingOfflineCoverCount > 0 && (
+              <Pressable
+                onPress={() => void backfillOfflineCoversNow()}
+                disabled={backfillingCovers}
+                style={({ pressed }) => [styles.coverSyncPill, pressed && styles.pressed]}
+              >
+                {backfillingCovers ? (
+                  <ActivityIndicator size="small" color="#FDE68A" />
+                ) : (
+                  <Ionicons name="images-outline" size={15} color="#FDE68A" />
+                )}
+                <Text style={styles.coverSyncText} numberOfLines={1}>
+                  {backfillingCovers
+                    ? `Menyimpan cover album offline... (sisa ${missingOfflineCoverCount})`
+                    : `${missingOfflineCoverCount} cover belum tersimpan • Ketuk saat online`}
+                </Text>
+              </Pressable>
             )}
           </View>
 
@@ -266,6 +297,23 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontWeight: '800',
     fontSize: 13.5,
+  },
+  coverSyncPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 12,
+    backgroundColor: 'rgba(251, 191, 36, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(251, 191, 36, 0.28)',
+  },
+  coverSyncText: {
+    flex: 1,
+    color: '#FDE68A',
+    fontSize: 12,
+    fontWeight: '600',
   },
   filterBar: {
     flexDirection: 'row',

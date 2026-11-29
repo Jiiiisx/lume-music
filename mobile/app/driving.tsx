@@ -1,7 +1,6 @@
 import React, { useEffect } from 'react';
 import {
   ActivityIndicator,
-  Image,
   Pressable,
   StyleSheet,
   Text,
@@ -14,6 +13,7 @@ import { useRouter } from 'expo-router';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { LumeCore } from '../modules/lume-core';
 import { AmbientBackdrop } from '../src/components/AmbientBackdrop';
+import { ArtworkImage } from '../src/components/ArtworkImage';
 import { usePlaybackProgress, usePlayer } from '../src/context/PlayerContext';
 import { LumeTheme } from '../src/theme';
 import { formatDurationMs, trackArtistDisplay } from '../src/types';
@@ -123,13 +123,14 @@ export default function DrivingModeScreen() {
           </View>
 
           <View style={styles.center}>
-            {currentTrack?.artwork_ref ? (
-              <Image source={{ uri: currentTrack.artwork_ref }} style={styles.art} />
-            ) : (
-              <View style={[styles.art, styles.artFallback]}>
-                <Ionicons name="musical-notes" size={64} color="rgba(255,255,255,0.65)" />
-              </View>
-            )}
+            <ArtworkImage
+              uri={currentTrack?.artwork_ref}
+              style={styles.art}
+              fallbackStyle={styles.artFallback}
+              iconName="musical-notes"
+              iconSize={64}
+              iconColor="rgba(255,255,255,0.65)"
+            />
 
             <Text style={styles.title} numberOfLines={2}>
               {currentTrack?.title ?? 'Pilih lagu untuk mulai berkendara'}

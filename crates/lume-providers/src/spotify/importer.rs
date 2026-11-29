@@ -29,6 +29,9 @@ pub fn needs_spotify_album_artwork(track: &Track) -> bool {
             if trimmed.is_empty() {
                 return true;
             }
+            if trimmed.starts_with("file://") {
+                return false;
+            }
             // Official Spotify album covers use the `ab67616d` prefix; playlist covers use
             // `ab67706c` / `ab67706f` / `mosaic.scdn.co`.
             !trimmed.contains("ab67616d")

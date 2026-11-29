@@ -25,6 +25,7 @@ import Animated, {
   withSpring,
 } from 'react-native-reanimated';
 import { LumeCore } from '../modules/lume-core';
+import { ArtworkImage } from '../src/components/ArtworkImage';
 import { SyncedLyricsView } from '../src/components/SyncedLyricsView';
 import { usePlaybackProgress, usePlayer } from '../src/context/PlayerContext';
 import { LumeTheme } from '../src/theme';
@@ -350,13 +351,14 @@ export default function PlayerModal() {
             style={styles.artContainer}
           >
             <Animated.View style={[styles.coverFrame, coverAnimatedStyle]}>
-              {currentTrack.artwork_ref ? (
-                <Image source={{ uri: currentTrack.artwork_ref }} style={styles.coverArt} />
-              ) : (
-                <View style={[styles.coverArt, styles.coverFallback]}>
-                  <Ionicons name="musical-notes" size={76} color="rgba(255,255,255,0.65)" />
-                </View>
-              )}
+              <ArtworkImage
+                uri={currentTrack.artwork_ref}
+                style={styles.coverArt}
+                fallbackStyle={styles.coverFallback}
+                iconName="musical-notes"
+                iconSize={76}
+                iconColor="rgba(255,255,255,0.65)"
+              />
             </Animated.View>
           </Animated.View>
         )}

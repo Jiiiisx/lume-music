@@ -1,5 +1,5 @@
 import React from 'react';
-import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { usePlayer } from '../context/PlayerContext';
 import { LumeTheme } from '../theme';
@@ -9,6 +9,7 @@ import {
   trackArtistDisplay,
   trackSourceBadge,
 } from '../types';
+import { ArtworkImage } from './ArtworkImage';
 
 interface TrackRowProps {
   track: Track;
@@ -54,13 +55,13 @@ export const TrackRow = React.memo(function TrackRow({
       )}
 
       <View style={styles.artWrap}>
-        {track.artwork_ref ? (
-          <Image source={{ uri: track.artwork_ref }} style={styles.art} />
-        ) : (
-          <View style={[styles.art, styles.artFallback]}>
-            <Ionicons name="musical-note" size={18} color="rgba(255,255,255,0.75)" />
-          </View>
-        )}
+        <ArtworkImage
+          uri={track.artwork_ref}
+          style={styles.art}
+          iconName="musical-note"
+          iconSize={18}
+          iconColor="rgba(255,255,255,0.75)"
+        />
         {isActive && (
           <View style={styles.playingOverlay}>
             <Ionicons name="musical-notes" size={16} color="#FFFFFF" />

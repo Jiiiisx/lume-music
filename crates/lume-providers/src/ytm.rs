@@ -577,6 +577,24 @@ fn partition_music_search_main_items(
     }
 }
 
+/// Runs a `rustypipe` query inside an isolated Tokio task so upstream `rustypipe 0.11.4`
+/// panics (notably `visitor_data.rs:113` calling `.unwrap()` on `Error::Http` when offline)
+/// are cleanly turned into `CoreError::Network` instead of aborting across FFI.
+async fn run_rustypipe_safe<T, F>(context: &'static str, fut: F) -> Result<T, CoreError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, rustypipe::error::Error>> + Send + 'static,
+{
+    match tokio::spawn(fut).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(e)) => Err(CoreError::Network(format!("{context}: {e}"))),
+        Err(join_err) if join_err.is_panic() => Err(CoreError::Network(
+            "Tidak dapat terhubung ke YouTube Music (mode offline / tanpa koneksi internet)".into(),
+        )),
+        Err(join_err) => Err(CoreError::Network(format!("{context}: {join_err}"))),
+    }
+}
+
 /// Anonymous YouTube Music catalog & stream provider powered by direct InnerTube (`VISIONOS`),
 /// `rustypipe`, and `yt-dlp` fallback, with session `visitorData`, stream URL, and catalog TTL caching.
 #[derive(Clone)]
@@ -850,17 +868,20 @@ impl YouTubeMusicProvider {
         let mut last_err = CoreError::ProviderUnavailable("no rustypipe client succeeded".into());
 
         for &client_type in clients {
-            let player = match self
-                .client
-                .query()
-                .player_from_client(video_id, client_type)
-                .await
+            let client = self.client.clone();
+            let vid = video_id.to_string();
+            let player = match run_rustypipe_safe("rustypipe player", async move {
+                client.query().player_from_client(&vid, client_type).await
+            })
+            .await
             {
                 Ok(p) => p,
                 Err(e) => {
-                    last_err = CoreError::ProviderUnavailable(format!(
-                        "rustypipe ({client_type:?}) failed: {e}"
-                    ));
+                    let is_net_offline = matches!(&e, CoreError::Network(msg) if msg.contains("offline") || msg.contains("error sending request"));
+                    last_err = e;
+                    if is_net_offline {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -968,12 +989,20 @@ impl YouTubeMusicProvider {
             });
         }
 
-        if let Ok(url) = self.resolve_via_innertube_visionos(trimmed).await {
-            self.put_cached_stream_url(trimmed, &url);
-            return Ok(ResolvedStream::HttpUrl {
-                url,
-                source: PlaybackSourceUsed::YouTubeDirect,
-            });
+        match self.resolve_via_innertube_visionos(trimmed).await {
+            Ok(url) => {
+                self.put_cached_stream_url(trimmed, &url);
+                return Ok(ResolvedStream::HttpUrl {
+                    url,
+                    source: PlaybackSourceUsed::YouTubeDirect,
+                });
+            }
+            Err(CoreError::Network(_)) => {
+                return Err(CoreError::Network(
+                    "Tidak ada koneksi internet untuk memuat stream. Pastikan lagu sudah diunduh offline.".into(),
+                ));
+            }
+            Err(_) => {}
         }
 
         let yt_dlp_bin = self
@@ -997,9 +1026,18 @@ impl YouTubeMusicProvider {
                         source: PlaybackSourceUsed::YouTubeDirect,
                     })
                 } else {
-                    Err(CoreError::ProviderUnavailable(format!(
-                        "YouTube stream blocked ({primary_err}). Install yt-dlp (`winget install yt-dlp.yt-dlp`) or configure yt-dlp.exe in Settings."
-                    )))
+                    #[cfg(target_os = "ios")]
+                    {
+                        Err(CoreError::Network(format!(
+                            "Gagal memuat stream YouTube ({primary_err}). Cek koneksi internet atau putar versi offline."
+                        )))
+                    }
+                    #[cfg(not(target_os = "ios"))]
+                    {
+                        Err(CoreError::ProviderUnavailable(format!(
+                            "YouTube stream blocked ({primary_err}). Install yt-dlp (`winget install yt-dlp.yt-dlp`) or configure yt-dlp.exe in Settings."
+                        )))
+                    }
                 }
             }
         }
@@ -1013,12 +1051,12 @@ impl YouTubeMusicProvider {
             return Ok(Vec::new());
         }
 
-        let res = self
-            .client
-            .query()
-            .music_search_videos(trimmed)
-            .await
-            .map_err(|e| CoreError::Network(format!("YouTube Music video search failed: {e}")))?;
+        let client = self.client.clone();
+        let q = trimmed.to_string();
+        let res = run_rustypipe_safe("YouTube Music video search failed", async move {
+            client.query().music_search_videos(&q).await
+        })
+        .await?;
 
         let tracks = res
             .items
@@ -1097,12 +1135,12 @@ impl YouTubeMusicProvider {
         if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let res = self
-            .client
-            .query()
-            .music_search_artists(trimmed)
-            .await
-            .map_err(|e| CoreError::Network(format!("YouTube Music artist search failed: {e}")))?;
+        let client = self.client.clone();
+        let q = trimmed.to_string();
+        let res = run_rustypipe_safe("YouTube Music artist search failed", async move {
+            client.query().music_search_artists(&q).await
+        })
+        .await?;
 
         Ok(res
             .items
@@ -1129,7 +1167,16 @@ impl YouTubeMusicProvider {
         let mut seen = std::collections::HashSet::with_capacity(limit);
         let mut first_err: Option<CoreError> = None;
 
-        match self.client.query().music_search_playlists(trimmed, false).await {
+        let client_official = self.client.clone();
+        let q_official = trimmed.to_string();
+        match run_rustypipe_safe("YouTube Music playlist search failed", async move {
+            client_official
+                .query()
+                .music_search_playlists(&q_official, false)
+                .await
+        })
+        .await
+        {
             Ok(page) => {
                 for item in page.items.items.into_iter().filter_map(map_ytm_playlist_item) {
                     if seen.insert(item.id.clone()) {
@@ -1141,14 +1188,21 @@ impl YouTubeMusicProvider {
                 }
             }
             Err(e) => {
-                first_err = Some(CoreError::Network(format!(
-                    "YouTube Music playlist search failed: {e}"
-                )));
+                first_err = Some(e);
             }
         }
 
         if out.len() < limit {
-            match self.client.query().music_search_playlists(trimmed, true).await {
+            let client_community = self.client.clone();
+            let q_community = trimmed.to_string();
+            match run_rustypipe_safe("YouTube Music playlist search failed", async move {
+                client_community
+                    .query()
+                    .music_search_playlists(&q_community, true)
+                    .await
+            })
+            .await
+            {
                 Ok(page) => {
                     for item in page.items.items.into_iter().filter_map(map_ytm_playlist_item) {
                         if seen.insert(item.id.clone()) {
@@ -1161,9 +1215,7 @@ impl YouTubeMusicProvider {
                 }
                 Err(e) => {
                     if first_err.is_none() {
-                        first_err = Some(CoreError::Network(format!(
-                            "YouTube Music playlist search failed: {e}"
-                        )));
+                        first_err = Some(e);
                     }
                 }
             }
@@ -1199,7 +1251,12 @@ impl YouTubeMusicProvider {
         }
 
         let track_limit = song_limit.saturating_add(video_limit).max(1);
-        let main_res = self.client.query().music_search_main(trimmed).await;
+        let client = self.client.clone();
+        let q = trimmed.to_string();
+        let main_res = run_rustypipe_safe("YouTube Music search failed", async move {
+            client.query().music_search_main(&q).await
+        })
+        .await;
 
         let mut catalog = match main_res {
             Ok(page) => partition_music_search_main_items(
@@ -1213,9 +1270,7 @@ impl YouTubeMusicProvider {
                 let tracks = self
                     .search(trimmed, track_limit)
                     .await
-                    .map_err(|_| {
-                        CoreError::Network(format!("YouTube Music search failed: {main_err}"))
-                    })?;
+                    .map_err(|_| main_err)?;
                 YtmCatalogSearchResult {
                     tracks,
                     artists: Vec::new(),
@@ -1250,12 +1305,12 @@ impl YouTubeMusicProvider {
         if let Some(cached) = self.artist_cache.get(trimmed) {
             return Ok(cached);
         }
-        let raw = self
-            .client
-            .query()
-            .music_artist(trimmed, true)
-            .await
-            .map_err(|e| CoreError::Network(format!("YouTube Music artist load failed: {e}")))?;
+        let client = self.client.clone();
+        let id_owned = trimmed.to_string();
+        let raw = run_rustypipe_safe("YouTube Music artist load failed", async move {
+            client.query().music_artist(&id_owned, true).await
+        })
+        .await?;
 
         let name = raw.name.trim().to_string();
         let avatar_url = select_best_thumbnail(&raw.header_image);
@@ -1306,12 +1361,12 @@ impl YouTubeMusicProvider {
         if let Some(cached) = self.album_cache.get(trimmed) {
             return Ok(cached);
         }
-        let raw = self
-            .client
-            .query()
-            .music_album(trimmed)
-            .await
-            .map_err(|e| CoreError::Network(format!("YouTube Music album load failed: {e}")))?;
+        let client = self.client.clone();
+        let id_owned = trimmed.to_string();
+        let raw = run_rustypipe_safe("YouTube Music album load failed", async move {
+            client.query().music_album(&id_owned).await
+        })
+        .await?;
 
         let title = raw.name.trim().to_string();
         let cover_url = select_best_thumbnail(&raw.cover);
@@ -1374,12 +1429,12 @@ impl YouTubeMusicProvider {
         if let Some(cached) = self.playlist_cache.get(trimmed) {
             return Ok(cached);
         }
-        let raw = self
-            .client
-            .query()
-            .music_playlist(trimmed)
-            .await
-            .map_err(|e| CoreError::Network(format!("YouTube Music playlist load failed: {e}")))?;
+        let client = self.client.clone();
+        let id_owned = trimmed.to_string();
+        let raw = run_rustypipe_safe("YouTube Music playlist load failed", async move {
+            client.query().music_playlist(&id_owned).await
+        })
+        .await?;
 
         let id = if raw.id.trim().is_empty() {
             trimmed.to_string()
@@ -1444,7 +1499,12 @@ impl YouTubeMusicProvider {
         let mut tracks = Vec::with_capacity(limit);
         let mut seen = std::collections::HashSet::with_capacity(limit);
 
-        if let Ok(charts) = self.client.query().music_charts(Some(country)).await {
+        let client = self.client.clone();
+        if let Ok(charts) = run_rustypipe_safe("YouTube Music charts load failed", async move {
+            client.query().music_charts(Some(country)).await
+        })
+        .await
+        {
             for item in charts.top_tracks.into_iter().chain(charts.trending_tracks) {
                 let t = map_track_item(item);
                 if seen.insert(t.uid.clone()) {
@@ -1484,12 +1544,12 @@ impl MusicProvider for YouTubeMusicProvider {
             return Ok(Vec::new());
         }
 
-        let res = self
-            .client
-            .query()
-            .music_search_tracks(trimmed)
-            .await
-            .map_err(|e| CoreError::Network(format!("YouTube Music search failed: {e}")))?;
+        let client = self.client.clone();
+        let q = trimmed.to_string();
+        let res = run_rustypipe_safe("YouTube Music search failed", async move {
+            client.query().music_search_tracks(&q).await
+        })
+        .await?;
 
         let tracks = res
             .items
@@ -1921,5 +1981,17 @@ mod tests {
         let instant_expire = TtlCache::new(Duration::from_nanos(0), 4);
         instant_expire.put("stale".into(), 99usize);
         assert_eq!(instant_expire.get("stale"), None);
+    }
+
+    #[tokio::test]
+    async fn rustypipe_safe_converts_upstream_offline_panic_to_network_error() {
+        let res: Result<String, CoreError> = run_rustypipe_safe("test", async {
+            panic!("called `Result::unwrap()` on an `Err` value: Http(\"error sending request\")");
+        })
+        .await;
+        match res {
+            Err(CoreError::Network(msg)) => assert!(msg.contains("offline"), "got: {msg}"),
+            other => panic!("expected CoreError::Network, got {other:?}"),
+        }
     }
 }

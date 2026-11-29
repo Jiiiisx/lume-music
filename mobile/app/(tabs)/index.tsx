@@ -1,7 +1,6 @@
 import React, { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Image,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -14,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
+import { ArtworkImage } from '../../src/components/ArtworkImage';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
 import { LumeTheme } from '../../src/theme';
@@ -108,8 +108,8 @@ export default function HomeScreen() {
 
   const subtitleText =
     offlineEntries.length > 0
-      ? `${getGreeting()} • ${offlineEntries.length} lagu siap offline`
-      : `${getGreeting()} • YouTube Music & Spotify`;
+      ? `${getGreeting()} • ${offlineEntries.length} offline`
+      : `${getGreeting()} • YTM & Spotify`;
 
   return (
     <AmbientBackdrop>
@@ -130,8 +130,15 @@ export default function HomeScreen() {
         >
           {/* Clean Desktop-inspired Header */}
           <View style={styles.header}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.brand}>Lume Music</Text>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text
+                style={styles.brand}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.82}
+              >
+                Lume Music
+              </Text>
               <Text style={styles.subBrand} numberOfLines={1}>
                 {subtitleText}
               </Text>
@@ -195,16 +202,13 @@ export default function HomeScreen() {
                       ]}
                     >
                       <View style={styles.recentArtWrap}>
-                        {track.artwork_ref ? (
-                          <Image
-                            source={{ uri: track.artwork_ref }}
-                            style={styles.recentArt}
-                          />
-                        ) : (
-                          <View style={[styles.recentArt, styles.artFallback]}>
-                            <Ionicons name="musical-notes" size={32} color="rgba(255,255,255,0.6)" />
-                          </View>
-                        )}
+                        <ArtworkImage
+                          uri={track.artwork_ref}
+                          style={styles.recentArt}
+                          iconName="musical-notes"
+                          iconSize={32}
+                          iconColor="rgba(255,255,255,0.62)"
+                        />
                         {isOffline && (
                           <View style={styles.recentOfflineDot}>
                             <Ionicons name="checkmark-circle" size={14} color={LumeTheme.emerald} />
@@ -352,7 +356,7 @@ const styles = StyleSheet.create({
   },
   brand: {
     color: '#FFFFFF',
-    fontSize: 28,
+    fontSize: 25,
     fontWeight: '800',
     letterSpacing: -0.6,
   },

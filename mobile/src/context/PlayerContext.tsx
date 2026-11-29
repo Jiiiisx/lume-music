@@ -148,6 +148,8 @@ interface PlayerContextValue {
   downloadingUids: Set<string>;
   offlineEntries: OfflineEntryDto[];
   offlineBytes: number;
+  missingOfflineCoverCount: number;
+  backfillingCovers: boolean;
   batchDownload: BatchDownloadState | null;
   palette: DynamicPaletteDto;
   dynamicThemeEnabled: boolean;
@@ -184,6 +186,7 @@ interface PlayerContextValue {
   removeOffline: (trackUid: string) => Promise<void>;
   clearAllOffline: () => Promise<void>;
   refreshOfflineCache: () => Promise<void>;
+  backfillOfflineCoversNow: () => Promise<void>;
   refreshLyrics: () => Promise<void>;
   setDynamicThemeEnabled: (enabled: boolean) => Promise<void>;
   openTrackMenu: (track: Track, context?: TrackMenuContext) => void;
@@ -215,6 +218,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const [playlistOfflineCounts, setPlaylistOfflineCounts] = useState<Record<string, number>>({});
   const [offlineEntries, setOfflineEntries] = useState<OfflineEntryDto[]>([]);
   const [offlineBytes, setOfflineBytes] = useState(0);
+  const [missingOfflineCoverCount, setMissingOfflineCoverCount] = useState(0);
+  const [backfillingCovers, setBackfillingCovers] = useState(false);
+  const missingOfflineCoverCountRef = useRef(0);
+  const backfillRunningRef = useRef(false);
   const [downloadingUids, setDownloadingUids] = useState<Set<string>>(new Set());
   const [batchDownload, setBatchDownload] = useState<BatchDownloadState | null>(null);
   const batchCancelRef = useRef(false);
@@ -288,21 +295,102 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     [offlineEntries]
   );
 
+  const updateDynamicPalette = useCallback(async (artworkRef: string | null) => {
+    if (!dynamicThemeEnabledRef.current || !artworkRef || !LumeCore.isAvailable()) {
+      setPalette(DEFAULT_PALETTE);
+      return;
+    }
+    try {
+      const extracted = await LumeCore.extractPalette(artworkRef);
+      setPalette(extracted);
+    } catch {
+      setPalette(DEFAULT_PALETTE);
+    }
+  }, []);
+
   const refreshOfflineCache = useCallback(async () => {
     if (!LumeCore.isAvailable()) return;
     try {
-      const [entries, bytes, counts] = await Promise.all([
+      const [entries, bytes, counts, coverStatus] = await Promise.all([
         LumeCore.listOfflineTracks(),
         LumeCore.offlineStorageBytes(),
         LumeCore.listPlaylistOfflineCounts().catch(() => ({})),
+        LumeCore.backfillOfflineCovers(0).catch(() => null),
       ]);
       setOfflineEntries(entries);
       setOfflineBytes(bytes);
       setPlaylistOfflineCounts(counts);
+      if (coverStatus) {
+        missingOfflineCoverCountRef.current = coverStatus.remaining;
+        setMissingOfflineCoverCount(coverStatus.remaining);
+      }
+
+      // Sync freshly resolved local `file://` covers into restored/active track & queue
+      // (heals stale container UUID artwork URIs or upgrades HTTPS art for Airplane Mode).
+      const localArtMap = new Map<string, string>();
+      for (const entry of entries) {
+        const ref = entry.track.artwork_ref;
+        if (ref && ref.startsWith('file://')) {
+          localArtMap.set(entry.track.uid, ref);
+        }
+      }
+      if (localArtMap.size > 0) {
+        const cur = currentTrackRef.current;
+        if (cur) {
+          const freshArt = localArtMap.get(cur.uid);
+          if (freshArt && freshArt !== cur.artwork_ref) {
+            const updatedCur = { ...cur, artwork_ref: freshArt };
+            currentTrackRef.current = updatedCur;
+            setCurrentTrack((prev) =>
+              prev && prev.uid === cur.uid ? { ...prev, artwork_ref: freshArt } : prev
+            );
+            void updateDynamicPalette(freshArt);
+          }
+        }
+        setQueue((prev) => {
+          let changed = false;
+          const next = prev.map((t) => {
+            const freshArt = localArtMap.get(t.uid);
+            if (freshArt && freshArt !== t.artwork_ref) {
+              changed = true;
+              return { ...t, artwork_ref: freshArt };
+            }
+            return t;
+          });
+          if (changed) {
+            queueRef.current = next;
+          }
+          return changed ? next : prev;
+        });
+      }
     } catch {
       // Non-fatal on cold start.
     }
-  }, []);
+  }, [updateDynamicPalette]);
+
+  const backfillOfflineCoversNow = useCallback(async () => {
+    if (!LumeCore.isAvailable() || backfillRunningRef.current) return;
+    backfillRunningRef.current = true;
+    setBackfillingCovers(true);
+    try {
+      for (let round = 0; round < 20; round++) {
+        const res = await LumeCore.backfillOfflineCovers(36);
+        missingOfflineCoverCountRef.current = res.remaining;
+        setMissingOfflineCoverCount(res.remaining);
+        if (res.cached > 0) {
+          await refreshOfflineCache();
+        }
+        if (res.remaining === 0 || res.network_failed || res.cached === 0) {
+          break;
+        }
+      }
+    } catch {
+      // Best-effort background cover cache; silently stops when offline.
+    } finally {
+      backfillRunningRef.current = false;
+      setBackfillingCovers(false);
+    }
+  }, [refreshOfflineCache]);
 
   const refreshLibraryState = useCallback(async () => {
     if (!LumeCore.isAvailable()) return;
@@ -317,19 +405,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       setPlaylistOfflineCounts(counts);
     } catch {
       // Non-fatal on cold start.
-    }
-  }, []);
-
-  const updateDynamicPalette = useCallback(async (artworkRef: string | null) => {
-    if (!dynamicThemeEnabledRef.current || !artworkRef || !LumeCore.isAvailable()) {
-      setPalette(DEFAULT_PALETTE);
-      return;
-    }
-    try {
-      const extracted = await LumeCore.extractPalette(artworkRef);
-      setPalette(extracted);
-    } catch {
-      setPalette(DEFAULT_PALETTE);
     }
   }, []);
 
@@ -385,7 +460,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       if (
         LumeCore.isAvailable() &&
         'Spotify' in track.source &&
-        (!track.artwork_ref || !track.artwork_ref.includes('ab67616d'))
+        (!track.artwork_ref ||
+          (!track.artwork_ref.startsWith('file://') && !track.artwork_ref.includes('ab67616d')))
       ) {
         LumeCore.enrichSpotifyArtwork([track], 1)
           .then((map) => {
@@ -443,6 +519,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
         setCurrentStream(resolved);
         currentStreamRef.current = resolved;
+
+        const effectiveArt = resolved.artwork_uri ?? track.artwork_ref;
+        if (resolved.artwork_uri && resolved.artwork_uri !== track.artwork_ref) {
+          const updatedTrack: Track = { ...track, artwork_ref: resolved.artwork_uri };
+          currentTrackRef.current = updatedTrack;
+          setCurrentTrack((prev) =>
+            prev && prev.uid === track.uid ? { ...prev, artwork_ref: resolved.artwork_uri! } : prev
+          );
+          setQueue((prev) =>
+            prev.map((q) =>
+              q.uid === track.uid ? { ...q, artwork_ref: resolved.artwork_uri! } : q
+            )
+          );
+          void updateDynamicPalette(resolved.artwork_uri);
+        }
+
         const player = playerRef.current;
         if (player) {
           player.replace({ uri: resolved.uri });
@@ -453,7 +545,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
               artist: trackArtistDisplay(track),
               albumTitle:
                 track.album ?? (resolved.is_offline ? 'Offline Library' : 'Lume Music'),
-              artworkUrl: track.artwork_ref ?? undefined,
+              artworkUrl: effectiveArt ?? undefined,
             },
             {
               showNextTrack: true,
@@ -732,6 +824,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     void refreshOfflineCache();
     void refreshLibraryState();
 
+    // Gently backfill missing on-disk covers for previously downloaded offline songs when online.
+    const backfillTimer = setTimeout(() => {
+      if (mounted && missingOfflineCoverCountRef.current > 0) {
+        void backfillOfflineCoversNow();
+      }
+    }, 1500);
+
     // Restore last playback session (queue, track, position, shuffle, repeat) on cold launch.
     void (async () => {
       try {
@@ -784,11 +883,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'background' || state === 'inactive') {
         persistSessionNow();
+      } else if (state === 'active' && missingOfflineCoverCountRef.current > 0) {
+        void backfillOfflineCoversNow();
       }
     });
 
     return () => {
       mounted = false;
+      clearTimeout(backfillTimer);
       appStateSub.remove();
       statusSub.remove();
       unsubRemote();
@@ -798,6 +900,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     };
   }, [
     advanceTrack,
+    backfillOfflineCoversNow,
     nextTrack,
     persistSessionNow,
     previousTrack,
@@ -1289,6 +1392,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       downloadingUids,
       offlineEntries,
       offlineBytes,
+      missingOfflineCoverCount,
+      backfillingCovers,
       batchDownload,
       palette,
       dynamicThemeEnabled,
@@ -1320,6 +1425,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       removeOffline,
       clearAllOffline,
       refreshOfflineCache,
+      backfillOfflineCoversNow,
       refreshLyrics,
       setDynamicThemeEnabled,
       openTrackMenu,
@@ -1347,6 +1453,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       downloadingUids,
       offlineEntries,
       offlineBytes,
+      missingOfflineCoverCount,
+      backfillingCovers,
       batchDownload,
       palette,
       dynamicThemeEnabled,
@@ -1378,6 +1486,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       removeOffline,
       clearAllOffline,
       refreshOfflineCache,
+      backfillOfflineCoversNow,
       refreshLyrics,
       setDynamicThemeEnabled,
       openTrackMenu,

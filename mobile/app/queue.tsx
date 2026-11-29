@@ -1,9 +1,10 @@
 import React from 'react';
-import { FlatList, Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import { FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { AmbientBackdrop } from '../src/components/AmbientBackdrop';
+import { ArtworkImage } from '../src/components/ArtworkImage';
 import { usePlayer } from '../src/context/PlayerContext';
 import { LumeTheme } from '../src/theme';
 import { formatDurationMs, trackArtistDisplay } from '../src/types';
@@ -90,13 +91,13 @@ export default function QueueModal() {
                 <Text style={[styles.idx, active && styles.idxActive]}>
                   {active ? '▶' : String(idx + 1).padStart(2, '0')}
                 </Text>
-                {track.artwork_ref ? (
-                  <Image source={{ uri: track.artwork_ref }} style={styles.art} />
-                ) : (
-                  <View style={[styles.art, styles.artFallback]}>
-                    <Ionicons name="musical-note" size={16} color="rgba(255,255,255,0.7)" />
-                  </View>
-                )}
+                <ArtworkImage
+                  uri={track.artwork_ref}
+                  style={styles.art}
+                  iconName="musical-note"
+                  iconSize={16}
+                  iconColor="rgba(255,255,255,0.7)"
+                />
                 <View style={{ flex: 1 }}>
                   <Text
                     style={[styles.trackTitle, active && styles.trackTitleActive]}

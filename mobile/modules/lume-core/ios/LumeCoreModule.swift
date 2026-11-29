@@ -419,5 +419,12 @@ public class LumeCoreModule: Module {
         try core.resolveArtistByNameJson(artistName: artistName)
       }
     }
+
+    AsyncFunction("backfillOfflineCovers") { (maxBatch: Int, promise: Promise) in
+      let cap = UInt32(max(0, min(maxBatch, 60)))
+      self.runAsync(promise) { core in
+        try core.backfillOfflineCoversJson(maxBatch: cap)
+      }
+    }
   }
 }

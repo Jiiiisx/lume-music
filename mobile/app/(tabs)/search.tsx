@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
+import { ArtworkImage } from '../../src/components/ArtworkImage';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
 import { ensureFreshSpotifyToken } from '../../src/services/spotifyAuth';
@@ -297,13 +297,13 @@ export default function SearchScreen() {
                       }
                       style={styles.artistCard}
                     >
-                      {artist.avatar_url ? (
-                        <Image source={{ uri: artist.avatar_url }} style={styles.artistAvatar} />
-                      ) : (
-                        <View style={[styles.artistAvatar, styles.artFallback]}>
-                          <Ionicons name="person" size={28} color="rgba(255,255,255,0.7)" />
-                        </View>
-                      )}
+                      <ArtworkImage
+                        uri={artist.avatar_url}
+                        style={styles.artistAvatar}
+                        iconName="person"
+                        iconSize={28}
+                        iconColor="rgba(255,255,255,0.7)"
+                      />
                       <Text style={styles.cardName} numberOfLines={1}>
                         {artist.name}
                       </Text>
@@ -355,13 +355,13 @@ export default function SearchScreen() {
                       }
                       style={styles.plCard}
                     >
-                      {pl.cover_url ? (
-                        <Image source={{ uri: pl.cover_url }} style={styles.plCover} />
-                      ) : (
-                        <View style={[styles.plCover, styles.artFallback]}>
-                          <Ionicons name="musical-notes" size={32} color="rgba(255,255,255,0.7)" />
-                        </View>
-                      )}
+                      <ArtworkImage
+                        uri={pl.cover_url}
+                        style={styles.plCover}
+                        iconName="musical-notes"
+                        iconSize={32}
+                        iconColor="rgba(255,255,255,0.7)"
+                      />
                       <Text style={styles.cardName} numberOfLines={1}>
                         {pl.name}
                       </Text>

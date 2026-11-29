@@ -7,6 +7,7 @@ import type {
   HealthCheckDto,
   LyricsData,
   MobileSpotifyAuthStartDto,
+  OfflineCoverBackfillDto,
   OfflineEntryDto,
   PlayableStreamDto,
   Playlist,
@@ -68,6 +69,7 @@ interface NativeLumeCoreModule {
   getSpotifyAlbumDetail(albumId: string): Promise<string>;
   getSpotifyRemotePlaylistDetail(playlistIdOrUrl: string): Promise<string>;
   resolveArtistByName(artistName: string): Promise<string>;
+  backfillOfflineCovers(maxBatch: number): Promise<string>;
   setKeepScreenAwake(enabled: boolean): void;
   showAudioRoutePicker(): void;
   enableRemoteTrackCommands(): void;
@@ -331,6 +333,12 @@ export const LumeCore = {
 
   async resolveArtistByName(artistName: string): Promise<ArtistSummary | null> {
     return JSON.parse(await ensureNative().resolveArtistByName(artistName)) as ArtistSummary | null;
+  },
+
+  async backfillOfflineCovers(maxBatch = 36): Promise<OfflineCoverBackfillDto> {
+    return JSON.parse(
+      await ensureNative().backfillOfflineCovers(maxBatch)
+    ) as OfflineCoverBackfillDto;
   },
 
   setKeepScreenAwake(enabled: boolean): void {
