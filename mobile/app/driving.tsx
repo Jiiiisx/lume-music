@@ -51,6 +51,9 @@ export default function DrivingModeScreen() {
     isPlaying,
     isBuffering,
     shuffle,
+    shuffleMode,
+    smartTrackUids,
+    smartShuffleLoading,
     repeat,
     sleepTimerMode,
     togglePlayPause,
@@ -70,6 +73,7 @@ export default function DrivingModeScreen() {
   }, []);
 
   const isLiked = currentTrack ? likedUids.has(currentTrack.uid) : false;
+  const isSmartMode = shuffleMode === 'smart';
   const nextUpTrack = (() => {
     if (queue.length <= 1) return null;
     for (let offset = 1; offset < queue.length; offset++) {
@@ -200,15 +204,23 @@ export default function DrivingModeScreen() {
             <View style={styles.quickActionsRow}>
               <Pressable
                 onPress={toggleShuffle}
-                style={[styles.quickBtn, shuffle && styles.quickBtnActive]}
+                style={[
+                  styles.quickBtn,
+                  shuffle && styles.quickBtnActive,
+                  isSmartMode && styles.quickBtnSmart,
+                ]}
               >
-                <Ionicons
-                  name="shuffle"
-                  size={20}
-                  color={shuffle ? LumeTheme.inkDark : '#FFFFFF'}
-                />
+                {isSmartMode && smartShuffleLoading ? (
+                  <ActivityIndicator size="small" color={LumeTheme.inkDark} />
+                ) : (
+                  <Ionicons
+                    name={isSmartMode ? 'sparkles' : 'shuffle'}
+                    size={20}
+                    color={shuffle ? LumeTheme.inkDark : '#FFFFFF'}
+                  />
+                )}
                 <Text style={[styles.quickBtnText, shuffle && styles.quickBtnTextActive]}>
-                  Acak
+                  {isSmartMode ? 'Smart' : 'Acak'}
                 </Text>
               </Pressable>
 
@@ -243,7 +255,11 @@ export default function DrivingModeScreen() {
 
             {nextUpTrack && (
               <View style={styles.nextUpCard}>
-                <Text style={styles.nextUpLabel}>BERIKUTNYA</Text>
+                <Text style={styles.nextUpLabel}>
+                  {smartTrackUids.has(nextUpTrack.uid)
+                    ? 'BERIKUTNYA • ✨ SMART SHUFFLE'
+                    : 'BERIKUTNYA'}
+                </Text>
                 <Text style={styles.nextUpTitle} numberOfLines={1}>
                   {nextUpTrack.title} • {trackArtistDisplay(nextUpTrack)}
                 </Text>
@@ -419,6 +435,10 @@ const styles = StyleSheet.create({
   quickBtnActive: {
     backgroundColor: '#FFFFFF',
     borderColor: '#FFFFFF',
+  },
+  quickBtnSmart: {
+    backgroundColor: LumeTheme.emerald,
+    borderColor: LumeTheme.emerald,
   },
   likeActiveBtn: {
     backgroundColor: 'rgba(244, 63, 94, 0.18)',

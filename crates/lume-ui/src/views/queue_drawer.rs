@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iced::widget::{button, column, container, image, row, scrollable, space, text};
 use iced::{Alignment, Background, Color, Element, Length, Padding};
@@ -8,7 +8,7 @@ use crate::theme::{AccentTheme, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD};
 use crate::views::Message;
 use crate::widgets::{
     cover_art_widget, ghost_button_style, glass_button_style, glass_elevated_style,
-    hidden_scrollbar, icon_chevron_down, icon_chevron_up, icon_close, icon_lyrics,
+    hidden_scrollbar, icon_chevron_down, icon_chevron_up, icon_close, icon_lyrics, icon_sparkles,
     thin_scrollable_style, track_row_button_style, GLASS_SUBTLE_BORDER, ICON_LIGHT, ICON_MUTED,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -35,6 +35,7 @@ fn queue_track_row<'a>(
     min_up_idx: usize,
     total_len: usize,
     is_current: bool,
+    is_smart: bool,
     dimmed: bool,
     art_handles: &'a HashMap<String, image::Handle>,
     accent: AccentTheme,
@@ -66,17 +67,36 @@ fn queue_track_row<'a>(
         TEXT_MUTED
     };
 
+    let artist_line = if is_smart {
+        format!("Smart Shuffle • {}", track.artist_display())
+    } else {
+        track.artist_display()
+    };
+
     let main_click = button(
         row![
             cover_art_widget(art, art_size, 8.0),
             column![
-                text(truncate_text(&track.title, max_title_chars))
-                    .size(13)
-                    .font(if is_current { FONT_BOLD } else { FONT_SEMIBOLD })
-                    .color(title_color),
-                text(truncate_text(&track.artist_display(), max_artist_chars))
+                row![
+                    text(truncate_text(&track.title, max_title_chars))
+                        .size(13)
+                        .font(if is_current { FONT_BOLD } else { FONT_SEMIBOLD })
+                        .color(title_color),
+                    if is_smart {
+                        Element::from(icon_sparkles(11.0, Color::from_rgb8(52, 211, 153)))
+                    } else {
+                        Element::from(space().width(0))
+                    },
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+                text(truncate_text(&artist_line, max_artist_chars))
                     .size(11)
-                    .color(artist_color),
+                    .color(if is_smart && !dimmed {
+                        Color::from_rgb8(110, 231, 183)
+                    } else {
+                        artist_color
+                    }),
             ]
             .spacing(2)
             .width(Length::Fill),
@@ -135,6 +155,7 @@ fn queue_track_row<'a>(
 pub fn view_inline_queue<'a>(
     queue_tracks: &[&'a Track],
     current_pos: Option<usize>,
+    smart_uids: &'a HashSet<String>,
     art_handles: &'a HashMap<String, image::Handle>,
     accent: AccentTheme,
 ) -> Element<'a, Message> {
@@ -245,6 +266,7 @@ pub fn view_inline_queue<'a>(
                 min_up_idx,
                 total_len,
                 false,
+                smart_uids.contains(&track.uid),
                 false,
                 art_handles,
                 accent,
@@ -274,6 +296,7 @@ pub fn view_inline_queue<'a>(
                 0,
                 total_len,
                 false,
+                smart_uids.contains(&track.uid),
                 true,
                 art_handles,
                 accent,
@@ -313,6 +336,7 @@ pub fn view_inline_queue<'a>(
 pub fn view_queue_drawer<'a>(
     queue_tracks: &[&'a Track],
     current_pos: Option<usize>,
+    smart_uids: &'a HashSet<String>,
     art_handles: &'a HashMap<String, image::Handle>,
     window_width: f32,
     accent: AccentTheme,
@@ -411,6 +435,7 @@ pub fn view_queue_drawer<'a>(
                 0,
                 total_len,
                 true,
+                smart_uids.contains(&cur_track.uid),
                 false,
                 art_handles,
                 accent,
@@ -460,6 +485,7 @@ pub fn view_queue_drawer<'a>(
                     min_up_idx,
                     total_len,
                     false,
+                    smart_uids.contains(&track.uid),
                     false,
                     art_handles,
                     accent,
@@ -489,6 +515,7 @@ pub fn view_queue_drawer<'a>(
                     0,
                     total_len,
                     false,
+                    smart_uids.contains(&track.uid),
                     true,
                     art_handles,
                     accent,

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use iced::widget::{button, column, container, image, mouse_area, row, scrollable, slider, space, text};
-use iced::{Alignment, Background, Element, Length};
-use lume_core::{PlaybackStatus, Playlist, RepeatMode, Track, TrackSource};
+use iced::{Alignment, Background, Color, Element, Length};
+use lume_core::{PlaybackStatus, Playlist, RepeatMode, ShuffleMode, Track, TrackSource};
 
 use crate::theme::{AccentTheme, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD};
 use crate::views::{Message, NowPlayingInfo, ViewMode};
@@ -10,9 +10,10 @@ use crate::widgets::{
     artist_link_button_style, cover_art_widget, floating_dock_style, ghost_button_style,
     glass_button_style, glass_elevated_style, hidden_scrollbar, icon_artist, icon_heart,
     icon_lyrics, icon_more, icon_next, icon_pause, icon_play, icon_playlist, icon_plus, icon_prev,
-    icon_queue, icon_refresh, icon_repeat, icon_shuffle, icon_volume, play_circle_button_style,
-    seek_slider_style, thin_scrollable_style, GLASS_SUBTLE_BORDER, ICON_HEART_ACTIVE, ICON_LIGHT,
-    ICON_MUTED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    icon_queue, icon_refresh, icon_repeat, icon_shuffle, icon_smart_shuffle, icon_sparkles,
+    icon_volume, play_circle_button_style, seek_slider_style, thin_scrollable_style,
+    GLASS_SUBTLE_BORDER, ICON_HEART_ACTIVE, ICON_LIGHT, ICON_MUTED, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 
 fn format_mm_ss(ms: u64) -> String {
@@ -94,11 +95,23 @@ pub fn view_player_bar<'a>(
             container(
                 column![
                     mouse_area(
-                        text(title_display)
-                            .size(13)
-                            .font(FONT_SEMIBOLD)
-                            .color(TEXT_PRIMARY)
-                            .wrapping(text::Wrapping::None),
+                        row![
+                            text(title_display)
+                                .size(13)
+                                .font(FONT_SEMIBOLD)
+                                .color(TEXT_PRIMARY)
+                                .wrapping(text::Wrapping::None),
+                            if info.current_is_smart {
+                                Element::from(icon_sparkles(
+                                    11.0,
+                                    Color::from_rgb8(52, 211, 153),
+                                ))
+                            } else {
+                                Element::from(space().width(0))
+                            },
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
                     )
                     .on_press(Message::SetViewMode(ViewMode::NowPlayingLyrics)),
                     artist_el,
@@ -192,18 +205,41 @@ pub fn view_player_bar<'a>(
     let max_dur = info.duration_ms.max(1) as f32;
     let cur_pos = (info.position_ms.min(info.duration_ms.max(1))) as f32;
 
+    let is_shuffled = info.shuffle_mode.is_shuffled();
+    let is_smart_shuffle = info.shuffle_mode == ShuffleMode::Smart;
+    let shuffle_icon = if is_smart_shuffle {
+        icon_smart_shuffle(14.0, Color::from_rgb8(52, 211, 153))
+    } else {
+        icon_shuffle(
+            13.0,
+            if is_shuffled {
+                accent.on_primary
+            } else {
+                ICON_MUTED
+            },
+        )
+    };
+
     let center_controls = column![
         row![
-            button(icon_shuffle(
-                13.0,
-                if info.shuffle {
-                    accent.on_primary
-                } else {
-                    ICON_MUTED
-                }
-            ))
+            button(
+                row![
+                    shuffle_icon,
+                    if is_smart_shuffle && info.smart_shuffle_loading {
+                        Element::from(
+                            text("…")
+                                .size(10)
+                                .color(Color::from_rgb8(52, 211, 153)),
+                        )
+                    } else {
+                        Element::from(space().width(0))
+                    },
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center),
+            )
             .padding([6, 8])
-            .style(glass_button_style(info.shuffle, accent))
+            .style(glass_button_style(is_shuffled && !is_smart_shuffle, accent))
             .on_press(Message::ToggleShuffle),
             button(icon_prev(15.0, ICON_LIGHT))
                 .padding([7, 9])

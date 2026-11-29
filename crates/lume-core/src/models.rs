@@ -278,6 +278,34 @@ impl RepeatMode {
     }
 }
 
+/// Three-state shuffle mode matching Spotify's Off -> Shuffle -> Smart Shuffle cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ShuffleMode {
+    #[default]
+    Off,
+    Normal,
+    Smart,
+}
+
+impl ShuffleMode {
+    /// Cycles through Off -> Normal -> Smart -> Off.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Normal,
+            Self::Normal => Self::Smart,
+            Self::Smart => Self::Off,
+        }
+    }
+
+    pub fn is_shuffled(self) -> bool {
+        matches!(self, Self::Normal | Self::Smart)
+    }
+
+    pub fn is_smart(self) -> bool {
+        matches!(self, Self::Smart)
+    }
+}
+
 /// Current state of the audio playback engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PlaybackStatus {

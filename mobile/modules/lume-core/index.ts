@@ -71,6 +71,11 @@ interface NativeLumeCoreModule {
   getSpotifyRemotePlaylistDetail(playlistIdOrUrl: string): Promise<string>;
   resolveArtistByName(artistName: string): Promise<string>;
   backfillOfflineCovers(maxBatch: number): Promise<string>;
+  getSmartShuffleRecommendations(
+    seedTracksJson: string,
+    excludeTracksJson: string,
+    limit: number
+  ): Promise<string>;
   setKeepScreenAwake(enabled: boolean): void;
   showAudioRoutePicker(): void;
   enableRemoteTrackCommands(): void;
@@ -346,6 +351,20 @@ export const LumeCore = {
     return JSON.parse(
       await ensureNative().backfillOfflineCovers(maxBatch)
     ) as OfflineCoverBackfillDto;
+  },
+
+  async getSmartShuffleRecommendations(
+    seedTracks: Track[],
+    excludeTracks: Track[],
+    limit = 12
+  ): Promise<Track[]> {
+    return JSON.parse(
+      await ensureNative().getSmartShuffleRecommendations(
+        JSON.stringify(seedTracks),
+        JSON.stringify(excludeTracks),
+        limit
+      )
+    ) as Track[];
   },
 
   setKeepScreenAwake(enabled: boolean): void {

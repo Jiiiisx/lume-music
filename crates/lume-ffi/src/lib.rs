@@ -2010,6 +2010,33 @@ impl LumeMobileCore {
             .cloned();
         to_json(&best)
     }
+
+    /// Generates Smart Shuffle recommendations using YouTube Music AutoMix/Radio seeded from
+    /// up to 3 tracks across any source (YouTube Music, Spotify via `yt_mappings`, or Local).
+    pub fn get_smart_shuffle_recommendations_json(
+        &self,
+        seed_tracks_json: String,
+        exclude_tracks_json: String,
+        limit: u32,
+    ) -> Result<String, LumeFfiError> {
+        let seeds: Vec<Track> = serde_json::from_str(&seed_tracks_json)
+            .map_err(|e| LumeFfiError::invalid(format!("invalid seed tracks JSON: {e}")))?;
+        let excludes: Vec<Track> = serde_json::from_str(&exclude_tracks_json)
+            .map_err(|e| LumeFfiError::invalid(format!("invalid exclude tracks JSON: {e}")))?;
+        let cap = (limit as usize).clamp(1, 30);
+
+        let tracks = self
+            .runtime
+            .block_on(lume_providers::generate_smart_shuffle_recommendations(
+                &self.ytm,
+                Some(&self.db),
+                &seeds,
+                &excludes,
+                cap,
+            ))
+            .map_err(|e| LumeFfiError::network(e.to_string()))?;
+        to_json(&tracks)
+    }
 }
 
 #[cfg(test)]

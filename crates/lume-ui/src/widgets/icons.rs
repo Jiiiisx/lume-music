@@ -84,6 +84,16 @@ pub fn icon_shuffle<'a, Message: 'a>(size: f32, color: Color) -> Element<'a, Mes
     render_svg(SVG, size, color)
 }
 
+pub fn icon_smart_shuffle<'a, Message: 'a>(size: f32, color: Color) -> Element<'a, Message> {
+    const SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l4.5 4.5"/><path d="M6.2 11.2 7.1 13.4 9.3 14.3 7.1 15.2 6.2 17.4 5.3 15.2 3.1 14.3 5.3 13.4Z" fill="#ffffff" stroke="none"/></svg>"##;
+    render_svg(SVG, size, color)
+}
+
+pub fn icon_sparkles<'a, Message: 'a>(size: f32, color: Color) -> Element<'a, Message> {
+    const SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M12 2.5 14.3 8.7 20.5 11 14.3 13.3 12 19.5 9.7 13.3 3.5 11 9.7 8.7Z"/><path d="M19 16 19.9 18.1 22 19 19.9 19.9 19 22 18.1 19.9 16 19 18.1 18.1Z"/></svg>"##;
+    render_svg(SVG, size, color)
+}
+
 pub fn icon_repeat<'a, Message: 'a>(size: f32, color: Color) -> Element<'a, Message> {
     const SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>"##;
     render_svg(SVG, size, color)

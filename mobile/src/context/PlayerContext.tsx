@@ -24,9 +24,16 @@ import {
   type PlayableStreamDto,
   type Playlist,
   type RepeatMode,
+  type ShuffleMode,
   type Track,
   trackArtistDisplay,
 } from '../types';
+import {
+  countUpcomingSmartTracks,
+  interleaveSmartRecommendations,
+  pickSmartSeeds,
+  stripSmartTracksFromQueue,
+} from '../utils/smartShuffle';
 
 const KEY_DYNAMIC_THEME = 'lume_dynamic_theme_enabled';
 const KEY_MANUAL_OFFLINE = 'lume_manual_offline_mode';
@@ -119,6 +126,8 @@ interface PersistedSession {
   queueIndex: number;
   positionMs: number;
   shuffle: boolean;
+  shuffleMode?: ShuffleMode;
+  smartTrackUids?: string[];
   repeat: RepeatMode;
 }
 
@@ -148,6 +157,9 @@ interface PlayerContextValue {
   connectionType: NetworkConnectionType;
   offlineNotice: OfflineNotice | null;
   shuffle: boolean;
+  shuffleMode: ShuffleMode;
+  smartTrackUids: Set<string>;
+  smartShuffleLoading: boolean;
   repeat: RepeatMode;
   sleepTimerMode: SleepTimerMode;
   sleepTimerEndMs: number | null;
@@ -238,7 +250,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const isOfflineMode = isDeviceOffline || manualOfflineMode;
   const isOfflineModeRef = useRef(isOfflineMode);
   isOfflineModeRef.current = isOfflineMode;
-  const [shuffle, setShuffle] = useState(false);
+  const [shuffleMode, setShuffleMode] = useState<ShuffleMode>('off');
+  const shuffle = shuffleMode !== 'off';
+  const [smartTrackUids, setSmartTrackUids] = useState<Set<string>>(new Set());
+  const [smartShuffleLoading, setSmartShuffleLoading] = useState(false);
   const [repeat, setRepeat] = useState<RepeatMode>('all');
   const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off');
   const [sleepTimerEndMs, setSleepTimerEndMs] = useState<number | null>(null);
@@ -266,7 +281,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const queueRef = useRef(queue);
   const originalQueueRef = useRef<Track[]>([]);
   const queueIndexRef = useRef(queueIndex);
+  const shuffleModeRef = useRef<ShuffleMode>(shuffleMode);
   const shuffleRef = useRef(shuffle);
+  const smartTrackUidsRef = useRef<Set<string>>(smartTrackUids);
+  const smartFetchGenRef = useRef(0);
+  const smartFetchingRef = useRef(false);
+  const offlineSmartWarnedRef = useRef(false);
   const repeatRef = useRef(repeat);
   const sleepTimerModeRef = useRef<SleepTimerMode>(sleepTimerMode);
   const sleepTimerEndMsRef = useRef<number | null>(sleepTimerEndMs);
@@ -284,7 +304,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
   queueRef.current = queue;
   queueIndexRef.current = queueIndex;
+  shuffleModeRef.current = shuffleMode;
   shuffleRef.current = shuffle;
+  smartTrackUidsRef.current = smartTrackUids;
   repeatRef.current = repeat;
   sleepTimerModeRef.current = sleepTimerMode;
   sleepTimerEndMsRef.current = sleepTimerEndMs;
@@ -304,6 +326,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         queueIndex: queueIndexRef.current,
         positionMs: progressStore.snapshot.positionMs,
         shuffle: shuffleRef.current,
+        shuffleMode: shuffleModeRef.current,
+        smartTrackUids: Array.from(smartTrackUidsRef.current),
         repeat: repeatRef.current,
       };
       const file = getSessionFile();
@@ -684,6 +708,107 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
   }, []);
 
+  const downgradeSmartToNormal = useCallback(
+    (toastMessage?: string) => {
+      smartFetchGenRef.current += 1;
+      smartFetchingRef.current = false;
+      setSmartShuffleLoading(false);
+      shuffleModeRef.current = 'normal';
+      shuffleRef.current = true;
+      setShuffleMode('normal');
+
+      if (smartTrackUidsRef.current.size > 0) {
+        const { nextQueue, nextIdx, nextSmartUids } = stripSmartTracksFromQueue(
+          queueRef.current,
+          queueIndexRef.current,
+          smartTrackUidsRef.current,
+          true
+        );
+        queueRef.current = nextQueue;
+        queueIndexRef.current = nextIdx;
+        smartTrackUidsRef.current = nextSmartUids;
+        setQueue(nextQueue);
+        setQueueIndex(nextIdx);
+        setSmartTrackUids(nextSmartUids);
+      }
+
+      if (toastMessage) {
+        notifyOffline(toastMessage);
+      }
+    },
+    [notifyOffline]
+  );
+
+  const fetchAndInjectSmartTracks = useCallback(
+    async (reason: 'activate' | 'topup' | 'new_queue') => {
+      if (shuffleModeRef.current !== 'smart' || !LumeCore.isAvailable()) return;
+      if (queueRef.current.length === 0) return;
+
+      if (isOfflineModeRef.current) {
+        downgradeSmartToNormal(
+          'Smart Shuffle butuh koneksi internet — beralih ke Acak biasa.'
+        );
+        return;
+      }
+
+      if (reason === 'topup' && smartFetchingRef.current) return;
+
+      const gen = ++smartFetchGenRef.current;
+      smartFetchingRef.current = true;
+      setSmartShuffleLoading(true);
+
+      try {
+        const curQueue = queueRef.current;
+        const curIdx = queueIndexRef.current;
+        const active =
+          curIdx >= 0 && curIdx < curQueue.length ? curQueue[curIdx] : currentTrackRef.current;
+        const seeds = pickSmartSeeds(curQueue, active, smartTrackUidsRef.current, 3);
+        if (seeds.length === 0) return;
+
+        const excludes = curQueue.slice(0, 250);
+        const recs = await LumeCore.getSmartShuffleRecommendations(seeds, excludes, 12);
+
+        if (gen !== smartFetchGenRef.current || shuffleModeRef.current !== 'smart') return;
+        if (isOfflineModeRef.current) {
+          downgradeSmartToNormal(
+            'Koneksi terputus — Smart Shuffle beralih ke Acak biasa.'
+          );
+          return;
+        }
+
+        if (recs.length > 0) {
+          const { nextQueue, nextSmartUids, insertedCount } = interleaveSmartRecommendations(
+            queueRef.current,
+            queueIndexRef.current,
+            smartTrackUidsRef.current,
+            recs,
+            3
+          );
+          if (insertedCount > 0) {
+            queueRef.current = nextQueue;
+            smartTrackUidsRef.current = nextSmartUids;
+            setQueue(nextQueue);
+            setSmartTrackUids(nextSmartUids);
+            persistSessionNow();
+          }
+        }
+      } catch {
+        if (gen !== smartFetchGenRef.current || shuffleModeRef.current !== 'smart') return;
+        if (reason === 'activate' || isOfflineModeRef.current) {
+          downgradeSmartToNormal(
+            'Smart Shuffle butuh koneksi internet — beralih ke Acak biasa.'
+          );
+        }
+      } finally {
+        if (gen === smartFetchGenRef.current) {
+          smartFetchingRef.current = false;
+          setSmartShuffleLoading(false);
+        }
+      }
+    },
+    [downgradeSmartToNormal, persistSessionNow]
+  );
+
   const advanceTrack = useCallback(
     async (isAutoFinish: boolean) => {
       if (isAutoFinish && sleepTimerModeRef.current === 'end_of_track') {
@@ -742,7 +867,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             if (reshuffled.length > 1 && reshuffled[0].uid === list[currentIdx]?.uid) {
               [reshuffled[0], reshuffled[1]] = [reshuffled[1], reshuffled[0]];
             }
+            smartTrackUidsRef.current = new Set();
+            setSmartTrackUids(new Set());
             await loadTrackInternal(reshuffled[0], reshuffled, 0);
+            if (shuffleModeRef.current === 'smart' && !offlineOnly) {
+              void fetchAndInjectSmartTracks('new_queue');
+            }
             return;
           }
           for (let i = 0; i <= Math.min(currentIdx, list.length - 1); i++) {
@@ -763,8 +893,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       }
 
       await loadTrackInternal(list[nextIdx], undefined, nextIdx);
+
+      if (
+        shuffleModeRef.current === 'smart' &&
+        !offlineOnly &&
+        countUpcomingSmartTracks(queueRef.current, nextIdx, smartTrackUidsRef.current, 15) < 2
+      ) {
+        void fetchAndInjectSmartTracks('topup');
+      }
     },
-    [cancelSleepTimer, loadTrackInternal, notifyOffline]
+    [cancelSleepTimer, fetchAndInjectSmartTracks, loadTrackInternal, notifyOffline]
   );
 
   const nextTrack = useCallback(async () => {
@@ -992,7 +1130,20 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             originalQueueRef.current = restoredOrig;
             queueIndexRef.current = idx;
             currentTrackRef.current = saved.currentTrack;
-            shuffleRef.current = Boolean(saved.shuffle);
+            const restoredShuffleMode: ShuffleMode =
+              saved.shuffleMode === 'smart' ||
+              saved.shuffleMode === 'normal' ||
+              saved.shuffleMode === 'off'
+                ? saved.shuffleMode
+                : saved.shuffle
+                  ? 'normal'
+                  : 'off';
+            const restoredSmartUids = new Set<string>(
+              Array.isArray(saved.smartTrackUids) ? saved.smartTrackUids : []
+            );
+            shuffleModeRef.current = restoredShuffleMode;
+            shuffleRef.current = restoredShuffleMode !== 'off';
+            smartTrackUidsRef.current = restoredSmartUids;
             repeatRef.current =
               saved.repeat === 'off' || saved.repeat === 'one' || saved.repeat === 'all'
                 ? saved.repeat
@@ -1002,7 +1153,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             setQueue(restoredQueue);
             setQueueIndex(idx);
             setCurrentTrack(saved.currentTrack);
-            setShuffle(shuffleRef.current);
+            setShuffleMode(restoredShuffleMode);
+            setSmartTrackUids(restoredSmartUids);
             setRepeat(repeatRef.current);
             publishProgress(
               Math.max(0, Math.min(saved.positionMs ?? 0, saved.currentTrack.duration_ms)),
@@ -1055,15 +1207,19 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     updateDynamicPalette,
   ]);
 
-  // Auto-backfill missing offline covers & dismiss offline notice as soon as connectivity returns.
+  // Auto-backfill missing offline covers & dismiss offline notice as soon as connectivity returns;
+  // automatically downgrade Smart Shuffle to normal Shuffle when connectivity drops.
   useEffect(() => {
     if (!isOfflineMode) {
+      offlineSmartWarnedRef.current = false;
       clearOfflineNotice();
       if (missingOfflineCoverCountRef.current > 0) {
         void backfillOfflineCoversNow();
       }
+    } else if (shuffleModeRef.current === 'smart') {
+      downgradeSmartToNormal('Koneksi terputus — Smart Shuffle beralih ke Acak biasa.');
     }
-  }, [backfillOfflineCoversNow, clearOfflineNotice, isOfflineMode]);
+  }, [backfillOfflineCoversNow, clearOfflineNotice, downgradeSmartToNormal, isOfflineMode]);
 
   // Countdown tick for Sleep Timer (only runs when minutes timer is active).
   useEffect(() => {
@@ -1092,17 +1248,31 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const effectiveShuffle =
-        overrideShuffle !== undefined ? overrideShuffle : shuffleRef.current;
-      if (overrideShuffle !== undefined && overrideShuffle !== shuffleRef.current) {
-        shuffleRef.current = overrideShuffle;
-        setShuffle(overrideShuffle);
+      const nextShuffleMode: ShuffleMode =
+        overrideShuffle === undefined
+          ? shuffleModeRef.current
+          : overrideShuffle
+            ? shuffleModeRef.current === 'smart' && !isOfflineModeRef.current
+              ? 'smart'
+              : 'normal'
+            : 'off';
+
+      if (nextShuffleMode !== shuffleModeRef.current) {
+        shuffleModeRef.current = nextShuffleMode;
+        shuffleRef.current = nextShuffleMode !== 'off';
+        setShuffleMode(nextShuffleMode);
       }
+
+      smartFetchGenRef.current += 1;
+      smartFetchingRef.current = false;
+      setSmartShuffleLoading(false);
+      smartTrackUidsRef.current = new Set();
+      setSmartTrackUids(new Set());
 
       const sourceList = newQueue && newQueue.length > 0 ? [...newQueue] : [track];
       originalQueueRef.current = sourceList;
 
-      if (effectiveShuffle && sourceList.length > 1) {
+      if (nextShuffleMode !== 'off' && sourceList.length > 1) {
         const rest = sourceList.filter((t) => t.uid !== track.uid);
         const shuffledQueue = [track, ...fisherYatesShuffle(rest)];
         await loadTrackInternal(track, shuffledQueue, 0, forceRematch);
@@ -1110,8 +1280,18 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         const idx = Math.max(0, sourceList.findIndex((t) => t.uid === track.uid));
         await loadTrackInternal(track, sourceList, idx, forceRematch);
       }
+
+      if (nextShuffleMode === 'smart') {
+        if (isOfflineModeRef.current) {
+          downgradeSmartToNormal(
+            'Smart Shuffle butuh koneksi internet — beralih ke Acak biasa.'
+          );
+        } else {
+          void fetchAndInjectSmartTracks('new_queue');
+        }
+      }
     },
-    [loadTrackInternal, notifyOffline]
+    [downgradeSmartToNormal, fetchAndInjectSmartTracks, loadTrackInternal, notifyOffline]
   );
 
   const playNext = useCallback(
@@ -1208,8 +1388,15 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       await loadTrackInternal(target, undefined, index);
+      if (
+        shuffleModeRef.current === 'smart' &&
+        !isOfflineModeRef.current &&
+        countUpcomingSmartTracks(queueRef.current, index, smartTrackUidsRef.current, 15) < 2
+      ) {
+        void fetchAndInjectSmartTracks('topup');
+      }
     },
-    [loadTrackInternal, notifyOffline]
+    [fetchAndInjectSmartTracks, loadTrackInternal, notifyOffline]
   );
 
   const clearUpcomingQueue = useCallback(() => {
@@ -1257,46 +1444,112 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const toggleShuffle = useCallback(() => {
-    const nextShuffle = !shuffleRef.current;
-    shuffleRef.current = nextShuffle;
-    setShuffle(nextShuffle);
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-
+    const curMode = shuffleModeRef.current;
     const curQueue = queueRef.current;
     const curIdx = queueIndexRef.current;
-    const active = curIdx >= 0 && curIdx < curQueue.length ? curQueue[curIdx] : currentTrackRef.current;
+    const active =
+      curIdx >= 0 && curIdx < curQueue.length ? curQueue[curIdx] : currentTrackRef.current;
 
-    if (curQueue.length <= 1) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
-    if (nextShuffle) {
-      if (originalQueueRef.current.length === 0) {
-        originalQueueRef.current = [...curQueue];
+    // Cycle: off -> normal -> smart -> off (with graceful offline fallback).
+    if (curMode === 'off') {
+      offlineSmartWarnedRef.current = false;
+      shuffleModeRef.current = 'normal';
+      shuffleRef.current = true;
+      setShuffleMode('normal');
+
+      if (curQueue.length > 1) {
+        if (originalQueueRef.current.length === 0) {
+          originalQueueRef.current = [...curQueue];
+        }
+        if (active) {
+          const rest = curQueue.filter((t, i) => i !== curIdx && t.uid !== active.uid);
+          const shuffled = [active, ...fisherYatesShuffle(rest)];
+          queueRef.current = shuffled;
+          queueIndexRef.current = 0;
+          setQueue(shuffled);
+          setQueueIndex(0);
+        } else {
+          const shuffled = fisherYatesShuffle(curQueue);
+          queueRef.current = shuffled;
+          queueIndexRef.current = 0;
+          setQueue(shuffled);
+          setQueueIndex(0);
+        }
       }
-      if (active) {
-        const rest = curQueue.filter((t, i) => i !== curIdx && t.uid !== active.uid);
-        const shuffled = [active, ...fisherYatesShuffle(rest)];
-        queueRef.current = shuffled;
+      persistSessionNow();
+      return;
+    }
+
+    if (curMode === 'normal') {
+      if (isOfflineModeRef.current) {
+        if (!offlineSmartWarnedRef.current) {
+          offlineSmartWarnedRef.current = true;
+          notifyOffline(
+            'Smart Shuffle butuh koneksi internet — menggunakan Acak biasa. Ketuk lagi untuk matikan Acak.'
+          );
+          return;
+        }
+        // Second tap while offline cleanly turns Shuffle off so user is never trapped.
+        offlineSmartWarnedRef.current = false;
+      } else {
+        shuffleModeRef.current = 'smart';
+        shuffleRef.current = true;
+        setShuffleMode('smart');
+        if (originalQueueRef.current.length === 0 && curQueue.length > 0) {
+          originalQueueRef.current = curQueue.filter((t) => !smartTrackUidsRef.current.has(t.uid));
+        }
+        persistSessionNow();
+        void fetchAndInjectSmartTracks('activate');
+        return;
+      }
+    }
+
+    // Leaving 'smart' (or 'normal' on second offline tap) -> 'off'
+    smartFetchGenRef.current += 1;
+    smartFetchingRef.current = false;
+    setSmartShuffleLoading(false);
+    shuffleModeRef.current = 'off';
+    shuffleRef.current = false;
+    setShuffleMode('off');
+
+    const activeWasSmart = Boolean(active && smartTrackUidsRef.current.has(active.uid));
+    const nextSmartUids = activeWasSmart && active ? new Set([active.uid]) : new Set<string>();
+    smartTrackUidsRef.current = nextSmartUids;
+    setSmartTrackUids(nextSmartUids);
+
+    if (originalQueueRef.current.length > 0) {
+      const restoredOrig = [...originalQueueRef.current];
+      if (activeWasSmart && active) {
+        const restored = [active, ...restoredOrig.filter((t) => t.uid !== active.uid)];
+        queueRef.current = restored;
         queueIndexRef.current = 0;
-        setQueue(shuffled);
+        setQueue(restored);
         setQueueIndex(0);
       } else {
-        const shuffled = fisherYatesShuffle(curQueue);
-        queueRef.current = shuffled;
-        queueIndexRef.current = 0;
-        setQueue(shuffled);
-        setQueueIndex(0);
+        const restoredIdx = active
+          ? Math.max(0, restoredOrig.findIndex((t) => t.uid === active.uid))
+          : 0;
+        queueRef.current = restoredOrig;
+        queueIndexRef.current = restoredIdx;
+        setQueue(restoredOrig);
+        setQueueIndex(restoredIdx);
       }
-    } else if (originalQueueRef.current.length > 0) {
-      const restored = [...originalQueueRef.current];
-      const restoredIdx = active
-        ? Math.max(0, restored.findIndex((t) => t.uid === active.uid))
-        : 0;
-      queueRef.current = restored;
-      queueIndexRef.current = restoredIdx;
-      setQueue(restored);
-      setQueueIndex(restoredIdx);
+    } else if (curQueue.length > 0) {
+      const { nextQueue, nextIdx } = stripSmartTracksFromQueue(
+        curQueue,
+        curIdx,
+        smartTrackUidsRef.current,
+        true
+      );
+      queueRef.current = nextQueue;
+      queueIndexRef.current = nextIdx;
+      setQueue(nextQueue);
+      setQueueIndex(nextIdx);
     }
-  }, []);
+    persistSessionNow();
+  }, [fetchAndInjectSmartTracks, notifyOffline, persistSessionNow]);
 
   const cycleRepeat = useCallback(() => {
     const cur = repeatRef.current;
@@ -1586,6 +1839,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       connectionType,
       offlineNotice,
       shuffle,
+      shuffleMode,
+      smartTrackUids,
+      smartShuffleLoading,
       repeat,
       sleepTimerMode,
       sleepTimerEndMs,
@@ -1655,6 +1911,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       connectionType,
       offlineNotice,
       shuffle,
+      shuffleMode,
+      smartTrackUids,
+      smartShuffleLoading,
       repeat,
       sleepTimerMode,
       sleepTimerEndMs,

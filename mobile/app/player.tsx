@@ -158,6 +158,9 @@ export default function PlayerModal() {
     isPlaying,
     isBuffering,
     shuffle,
+    shuffleMode,
+    smartTrackUids,
+    smartShuffleLoading,
     repeat,
     sleepTimerMode,
     sleepTimerEndMs,
@@ -236,6 +239,8 @@ export default function PlayerModal() {
   const isLiked = likedUids.has(currentTrack.uid);
   const isOffline = offlineUids.has(currentTrack.uid);
   const isDownloading = downloadingUids.has(currentTrack.uid);
+  const isSmartRecommended = smartTrackUids.has(currentTrack.uid);
+  const isSmartMode = shuffleMode === 'smart';
 
   const sleepLabel =
     sleepTimerMode === 'end_of_track'
@@ -372,9 +377,17 @@ export default function PlayerModal() {
         <View style={styles.bottomSection}>
           <View style={styles.metaRow}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.trackTitle} numberOfLines={1}>
-                {currentTrack.title}
-              </Text>
+              <View style={styles.titleRow}>
+                <Text style={styles.trackTitle} numberOfLines={1}>
+                  {currentTrack.title}
+                </Text>
+                {isSmartRecommended && (
+                  <View style={styles.smartPill}>
+                    <Ionicons name="sparkles" size={10} color={LumeTheme.emerald} />
+                    <Text style={styles.smartPillText}>Smart</Text>
+                  </View>
+                )}
+              </View>
               <Pressable onPress={() => void handleOpenArtist()} style={styles.artistLine}>
                 {currentStream?.is_offline && (
                   <Ionicons name="checkmark-circle" size={14} color={LumeTheme.emerald} />
@@ -445,16 +458,39 @@ export default function PlayerModal() {
           <View style={styles.controlsRow}>
             <Pressable
               onPress={toggleShuffle}
-              style={[styles.ctrlBtn, shuffle && styles.ctrlBtnActive]}
+              style={[
+                styles.ctrlBtn,
+                shuffle && styles.ctrlBtnActive,
+                isSmartMode && styles.ctrlBtnSmart,
+              ]}
               hitSlop={8}
-              accessibilityLabel={shuffle ? 'Shuffle On' : 'Shuffle Off'}
+              accessibilityLabel={
+                isSmartMode ? 'Smart Shuffle On' : shuffle ? 'Shuffle On' : 'Shuffle Off'
+              }
             >
-              <Ionicons
-                name="shuffle"
-                size={21}
-                color={shuffle ? '#FFFFFF' : 'rgba(255,255,255,0.44)'}
-              />
-              {shuffle && <View style={styles.activeDot} />}
+              {isSmartMode && smartShuffleLoading ? (
+                <ActivityIndicator size="small" color={LumeTheme.emerald} />
+              ) : (
+                <Ionicons
+                  name="shuffle"
+                  size={21}
+                  color={
+                    isSmartMode
+                      ? LumeTheme.emerald
+                      : shuffle
+                        ? '#FFFFFF'
+                        : 'rgba(255,255,255,0.44)'
+                  }
+                />
+              )}
+              {isSmartMode && (
+                <View style={styles.smartSparkleBadge}>
+                  <Ionicons name="sparkles" size={9} color={LumeTheme.inkDark} />
+                </View>
+              )}
+              {shuffle && (
+                <View style={[styles.activeDot, isSmartMode && styles.activeDotSmart]} />
+              )}
             </Pressable>
 
             <Pressable
@@ -755,6 +791,7 @@ const styles = StyleSheet.create({
     fontSize: 22,
     fontWeight: '800',
     letterSpacing: -0.3,
+    flexShrink: 1,
   },
   artistLine: {
     flexDirection: 'row',
@@ -841,6 +878,46 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255, 255, 255, 0.18)',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.28)',
+  },
+  ctrlBtnSmart: {
+    backgroundColor: 'rgba(16, 185, 129, 0.18)',
+    borderColor: 'rgba(16, 185, 129, 0.48)',
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  smartPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    backgroundColor: 'rgba(16, 185, 129, 0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.42)',
+  },
+  smartPillText: {
+    color: '#6EE7B7',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.3,
+  },
+  smartSparkleBadge: {
+    position: 'absolute',
+    top: 4,
+    right: 5,
+    width: 15,
+    height: 15,
+    borderRadius: 7.5,
+    backgroundColor: LumeTheme.emerald,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  activeDotSmart: {
+    backgroundColor: LumeTheme.emerald,
   },
   playCircle: {
     width: 70,

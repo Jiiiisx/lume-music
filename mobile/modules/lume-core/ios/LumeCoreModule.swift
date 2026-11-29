@@ -537,5 +537,16 @@ public class LumeCoreModule: Module {
         try core.backfillOfflineCoversJson(maxBatch: cap)
       }
     }
+
+    AsyncFunction("getSmartShuffleRecommendations") { (seedTracksJson: String, excludeTracksJson: String, limit: Int, promise: Promise) in
+      let cap = UInt32(max(1, min(limit, 30)))
+      self.runAsync(promise) { core in
+        try core.getSmartShuffleRecommendationsJson(
+          seedTracksJson: seedTracksJson,
+          excludeTracksJson: excludeTracksJson,
+          limit: cap
+        )
+      }
+    }
   }
 }

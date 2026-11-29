@@ -1,5 +1,6 @@
 pub mod local;
 pub mod lyrics;
+pub mod smart_shuffle;
 pub mod spotify;
 pub mod ytm;
 
@@ -9,6 +10,9 @@ pub use local::{
 pub use lyrics::{
     join_syllable_words_text, parse_lrc, parse_lyricsplus_json, parse_ttml, ChainedLyricsProvider,
     LrclibClient, LyricsPlusClient, DEFAULT_LYRICSPLUS_BASES,
+};
+pub use smart_shuffle::{
+    blend_and_filter_recommendations, generate_smart_shuffle_recommendations,
 };
 pub use spotify::{
     build_authorize_url, build_fallback_search_query, canonical_playlist_url, clean_track_title,

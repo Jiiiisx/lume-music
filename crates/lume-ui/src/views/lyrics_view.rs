@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iced::alignment::Horizontal;
 use iced::widget::{
     button, column, container, image, mouse_area, row, scrollable, slider, space, text, Id,
 };
 use iced::{Alignment, Background, Color, Element, Length, Padding, Shadow, Vector};
-use lume_core::{LyricsData, PlaybackStatus, RepeatMode, Track};
+use lume_core::{LyricsData, PlaybackStatus, RepeatMode, ShuffleMode, Track};
 use lume_storage::LyricsVisualMode;
 
 use crate::lyrics_anim::{
@@ -21,7 +21,7 @@ use crate::widgets::{
     cover_art_widget, ghost_button_style, glass_button_style, glass_elevated_style,
     hidden_scrollbar, icon_back, icon_heart, icon_lyrics, icon_more, icon_music, icon_next,
     icon_pause, icon_play, icon_prev, icon_queue, icon_refresh, icon_repeat, icon_shuffle,
-    icon_volume, play_circle_button_style, primary_pill_button_style, seek_slider_style,
+    icon_smart_shuffle, icon_volume, play_circle_button_style, primary_pill_button_style, seek_slider_style,
     thin_scrollable_style, traffic_light_button_style, SpicyLyricLine, ICON_HEART_ACTIVE,
     ICON_LIGHT, ICON_MUTED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -72,6 +72,7 @@ pub struct LyricsViewProps<'a> {
     pub queue_open: bool,
     pub queue_tracks: Vec<&'a Track>,
     pub queue_current_pos: Option<usize>,
+    pub smart_uids: &'a HashSet<String>,
     pub status_banner: Option<&'a str>,
     pub accent: AccentTheme,
 }
@@ -396,18 +397,26 @@ pub fn view_now_playing_lyrics<'a>(props: LyricsViewProps<'a>) -> Element<'a, Me
     ]
     .spacing(4);
 
-    let transport_row = row![
-        button(icon_shuffle(
+    let is_shuffled = props.info.shuffle_mode.is_shuffled();
+    let is_smart_shuffle = props.info.shuffle_mode == ShuffleMode::Smart;
+    let shuffle_el = if is_smart_shuffle {
+        icon_smart_shuffle(15.0, Color::from_rgb8(52, 211, 153))
+    } else {
+        icon_shuffle(
             14.0,
-            if props.info.shuffle {
+            if is_shuffled {
                 accent.on_primary
             } else {
                 ICON_MUTED
-            }
-        ))
-        .padding([8, 10])
-        .style(glass_button_style(props.info.shuffle, accent))
-        .on_press(Message::ToggleShuffle),
+            },
+        )
+    };
+
+    let transport_row = row![
+        button(shuffle_el)
+            .padding([8, 10])
+            .style(glass_button_style(is_shuffled && !is_smart_shuffle, accent))
+            .on_press(Message::ToggleShuffle),
         button(icon_prev(16.0, ICON_LIGHT))
             .padding([9, 11])
             .style(ghost_button_style)
@@ -521,6 +530,7 @@ pub fn view_now_playing_lyrics<'a>(props: LyricsViewProps<'a>) -> Element<'a, Me
         right_col = right_col.push(view_inline_queue(
             &props.queue_tracks,
             props.queue_current_pos,
+            props.smart_uids,
             props.art_handles,
             accent,
         ));

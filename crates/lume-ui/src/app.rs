@@ -10,16 +10,17 @@ use lume_audio::{AudioCommand, AudioEngineHandle, AudioEvent};
 use lume_core::{
     AlbumDetail, AlbumSummary, ArtistProfile, ArtistSummary, CatalogSource, LyricsData,
     MusicProvider, PlaybackSourceUsed, PlaybackStatus, Playlist, QueueActionResult, QueueEngine,
-    RemotePlaylistDetail, RemotePlaylistSummary, ResolvedStream, Track, TrackSource,
+    RemotePlaylistDetail, RemotePlaylistSummary, ResolvedStream, ShuffleMode, Track, TrackSource,
 };
 use lume_providers::{
     canonical_playlist_url, detect_yt_dlp_binary, ensure_fresh_token, fetch_spotify_album_embed,
     fetch_spotify_artist_embed, fetch_spotify_chart_tracks, fetch_spotify_track_oembed_cover,
-    find_sidecar_lrc, find_sidecar_ttml, import_spotify_playlist_url, login_spotify_playback,
-    login_spotify_web_api, needs_spotify_album_artwork, parse_exportify_csv, parse_lrc, parse_ttml,
-    read_embedded_lyrics, resolve_spotify_to_ytm_video_id, LocalProvider, LrclibClient,
-    LyricsPlusClient, SpotifyAccountTier, SpotifyApiError, SpotifyCatalogSearchResult,
-    SpotifyUserProfile, SpotifyWebClient, YouTubeMusicProvider, SPOTIFY_PLAYBACK_CLIENT_ID,
+    find_sidecar_lrc, find_sidecar_ttml, generate_smart_shuffle_recommendations,
+    import_spotify_playlist_url, login_spotify_playback, login_spotify_web_api,
+    needs_spotify_album_artwork, parse_exportify_csv, parse_lrc, parse_ttml, read_embedded_lyrics,
+    resolve_spotify_to_ytm_video_id, LocalProvider, LrclibClient, LyricsPlusClient,
+    SpotifyAccountTier, SpotifyApiError, SpotifyCatalogSearchResult, SpotifyUserProfile,
+    SpotifyWebClient, YouTubeMusicProvider, SPOTIFY_PLAYBACK_CLIENT_ID,
 };
 use lume_storage::{
     AppConfig, ArtCache, Database, GlassmorphismMode, LyricsCacheLookup, SpotifyTokenBundle,
@@ -493,6 +494,8 @@ pub struct LumeApp {
     spotify_search_cache: HashMap<String, (Instant, SpotifyCatalogSearchResult)>,
     play_request_id: u64,
     prefetched_for_play_id: u64,
+    smart_shuffle_request_id: u64,
+    smart_shuffle_loading: bool,
     yt_dlp_detected: Option<PathBuf>,
 
     active_artist_profile: Option<ArtistProfile>,
@@ -692,6 +695,8 @@ impl LumeApp {
             spotify_search_cache: HashMap::new(),
             play_request_id: 0,
             prefetched_for_play_id: 0,
+            smart_shuffle_request_id: 0,
+            smart_shuffle_loading: false,
             yt_dlp_detected,
             active_artist_profile: None,
             loading_artist: false,
@@ -2182,8 +2187,15 @@ impl LumeApp {
                 start_index,
             } => {
                 self.open_track_menu_uid = None;
+                self.smart_shuffle_request_id = self.smart_shuffle_request_id.wrapping_add(1);
+                self.smart_shuffle_loading = false;
                 if let Some(track) = self.queue.set_tracks(tracks, start_index).cloned() {
-                    return self.start_playing_track(track);
+                    let play_task = self.start_playing_track(track);
+                    if self.queue.shuffle_mode() == ShuffleMode::Smart {
+                        let smart_task = self.spawn_smart_shuffle_task(false);
+                        return Task::batch([play_task, smart_task]);
+                    }
+                    return play_task;
                 }
             }
             Message::PlayNext(track) => {
@@ -2351,7 +2363,14 @@ impl LumeApp {
                 return self.handle_play_pause_toggle();
             }
             Message::NextTrack => match self.queue.next() {
-                QueueActionResult::Play(track) => return self.start_playing_track(track),
+                QueueActionResult::Play(track) => {
+                    let play_task = self.start_playing_track(track);
+                    if self.queue.needs_smart_topup(2) && !self.smart_shuffle_loading {
+                        let topup = self.spawn_smart_shuffle_task(true);
+                        return Task::batch([play_task, topup]);
+                    }
+                    return play_task;
+                }
                 QueueActionResult::RestartCurrent => {
                     self.position_ms = 0;
                     if let Some(audio) = &self.audio {
@@ -2374,9 +2393,74 @@ impl LumeApp {
                 QueueActionResult::Stopped => self.stop_playback(),
             },
             Message::ToggleShuffle => {
-                let next = !self.queue.is_shuffle();
-                self.queue.set_shuffle(next);
+                let next = self.queue.shuffle_mode().next();
+                self.queue.set_shuffle_mode(next);
+                self.smart_shuffle_request_id = self.smart_shuffle_request_id.wrapping_add(1);
+                self.smart_shuffle_loading = false;
                 self.persist_session();
+                match next {
+                    ShuffleMode::Off => {
+                        self.status_toast = Some("Acak dimatikan".to_string());
+                    }
+                    ShuffleMode::Normal => {
+                        self.status_toast = Some("Acak lagu aktif".to_string());
+                    }
+                    ShuffleMode::Smart => {
+                        if self.queue.active_list().is_empty() {
+                            self.status_toast = Some("Smart Shuffle aktif".to_string());
+                        } else {
+                            self.status_toast = Some(
+                                "Smart Shuffle aktif — mencari lagu senada...".to_string(),
+                            );
+                            return self.spawn_smart_shuffle_task(false);
+                        }
+                    }
+                }
+            }
+            Message::SmartShuffleLoaded {
+                request_id,
+                is_topup,
+                result,
+            } => {
+                if request_id != self.smart_shuffle_request_id
+                    || self.queue.shuffle_mode() != ShuffleMode::Smart
+                {
+                    return Task::none();
+                }
+                self.smart_shuffle_loading = false;
+                match result {
+                    Ok(mut recs) => {
+                        self.apply_liked_flags(&mut recs);
+                        let keys = self.missing_art_keys(&recs);
+                        let inserted = self.queue.inject_smart_recommendations(recs, 3);
+                        self.persist_session();
+                        if !is_topup {
+                            if inserted > 0 {
+                                self.status_toast = Some(format!(
+                                    "Smart Shuffle menyisipkan {inserted} lagu rekomendasi"
+                                ));
+                            } else {
+                                self.status_toast = Some(
+                                    "Smart Shuffle aktif — antrean sudah terisi rekomendasi"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        if !keys.is_empty() {
+                            return self.preload_thumbnails_task(keys);
+                        }
+                    }
+                    Err(err) => {
+                        if !is_topup || is_likely_offline_error(&err) {
+                            self.queue.set_shuffle_mode(ShuffleMode::Normal);
+                            self.persist_session();
+                            self.status_toast = Some(
+                                "Smart Shuffle butuh koneksi internet — beralih ke Acak biasa."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
             }
             Message::CycleRepeat => {
                 let next = self.queue.repeat_mode().next();
@@ -2414,7 +2498,12 @@ impl LumeApp {
             }
             Message::QueueJumpTo(idx) => {
                 if let QueueActionResult::Play(track) = self.queue.jump_to(idx) {
-                    return self.start_playing_track(track);
+                    let play_task = self.start_playing_track(track);
+                    if self.queue.needs_smart_topup(2) && !self.smart_shuffle_loading {
+                        let topup = self.spawn_smart_shuffle_task(true);
+                        return Task::batch([play_task, topup]);
+                    }
+                    return play_task;
                 }
             }
             Message::QueueMove { from, to } => {
@@ -3111,7 +3200,14 @@ impl LumeApp {
                     }
                 }
                 AudioEvent::TrackEnded { .. } => match self.queue.next() {
-                    QueueActionResult::Play(track) => return self.start_playing_track(track),
+                    QueueActionResult::Play(track) => {
+                        let play_task = self.start_playing_track(track);
+                        if self.queue.needs_smart_topup(2) && !self.smart_shuffle_loading {
+                            let topup = self.spawn_smart_shuffle_task(true);
+                            return Task::batch([play_task, topup]);
+                        }
+                        return play_task;
+                    }
                     QueueActionResult::RestartCurrent => {
                         if let Some(track) = self.queue.current().cloned() {
                             return self.start_playing_track(track);
@@ -3225,13 +3321,20 @@ impl LumeApp {
             AccentTheme::default_cool()
         };
 
+        let current_is_smart = self
+            .queue
+            .current()
+            .is_some_and(|t| self.queue.is_smart_track(&t.uid));
+
         let info = NowPlayingInfo {
             track: self.queue.current(),
             status: self.status,
             source_used: self.source_used,
             position_ms: self.position_ms,
             duration_ms: self.duration_ms,
-            shuffle: self.queue.is_shuffle(),
+            shuffle_mode: self.queue.shuffle_mode(),
+            smart_shuffle_loading: self.smart_shuffle_loading,
+            current_is_smart,
             repeat: self.queue.repeat_mode(),
             volume: self.volume,
             muted: self.muted,
@@ -3263,6 +3366,7 @@ impl LumeApp {
                     queue_open: self.queue_open,
                     queue_tracks: self.queue.active_list(),
                     queue_current_pos: self.queue.current_pos(),
+                    smart_uids: self.queue.smart_uids(),
                     status_banner: self.status_toast.as_deref(),
                     accent,
                 });
@@ -3487,6 +3591,7 @@ impl LumeApp {
                         container(iced::widget::opaque(view_queue_drawer(
                             &active_list,
                             self.queue.current_pos(),
+                            self.queue.smart_uids(),
                             &self.art_handles,
                             self.window_width,
                             accent,
@@ -3812,6 +3917,50 @@ impl LumeApp {
             }
         }
         out
+    }
+
+    fn spawn_smart_shuffle_task(&mut self, is_topup: bool) -> Task<Message> {
+        let seeds = self.queue.smart_seed_tracks(3);
+        if seeds.is_empty() {
+            return Task::none();
+        }
+        let excludes: Vec<Track> = self
+            .queue
+            .active_list()
+            .into_iter()
+            .take(250)
+            .cloned()
+            .collect();
+        let ytm = match self.get_ytm_provider() {
+            Ok(p) => p,
+            Err(err) => {
+                if !is_topup {
+                    self.queue.set_shuffle_mode(ShuffleMode::Normal);
+                    self.status_toast = Some(format!(
+                        "Smart Shuffle gagal ({err}) — beralih ke Acak biasa."
+                    ));
+                }
+                return Task::none();
+            }
+        };
+
+        self.smart_shuffle_request_id = self.smart_shuffle_request_id.wrapping_add(1);
+        let request_id = self.smart_shuffle_request_id;
+        self.smart_shuffle_loading = true;
+        let db = self.db.clone();
+
+        Task::perform(
+            async move {
+                generate_smart_shuffle_recommendations(&ytm, Some(db.as_ref()), &seeds, &excludes, 12)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Message::SmartShuffleLoaded {
+                request_id,
+                is_topup,
+                result,
+            },
+        )
     }
 
     fn handle_play_pause_toggle(&mut self) -> Task<Message> {

@@ -13,7 +13,7 @@ use lume_audio::AudioEvent;
 use lume_core::{
     AlbumDetail, AlbumSummary, ArtistProfile, ArtistSummary, CatalogSource, LyricsData,
     PlaybackSourceUsed, PlaybackStatus, Playlist, RemotePlaylistDetail, RemotePlaylistSummary,
-    RepeatMode, ResolvedStream, Track, TrackSource,
+    RepeatMode, ResolvedStream, ShuffleMode, Track, TrackSource,
 };
 use lume_providers::{
     ScanReport, SpotifyAccountTier, SpotifyCatalogSearchResult, SpotifyUserProfile,
@@ -279,6 +279,11 @@ pub enum Message {
     NextTrack,
     PreviousTrack,
     ToggleShuffle,
+    SmartShuffleLoaded {
+        request_id: u64,
+        is_topup: bool,
+        result: Result<Vec<Track>, String>,
+    },
     CycleRepeat,
     SeekSliderChanged(u64),
     SeekTo(u64),
@@ -370,7 +375,9 @@ pub struct NowPlayingInfo<'a> {
     pub source_used: Option<PlaybackSourceUsed>,
     pub position_ms: u64,
     pub duration_ms: u64,
-    pub shuffle: bool,
+    pub shuffle_mode: ShuffleMode,
+    pub smart_shuffle_loading: bool,
+    pub current_is_smart: bool,
     pub repeat: RepeatMode,
     pub volume: f32,
     pub muted: bool,

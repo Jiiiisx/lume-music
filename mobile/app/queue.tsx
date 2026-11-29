@@ -1,5 +1,5 @@
 import React from 'react';
-import { FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
@@ -17,6 +17,9 @@ export default function QueueModal() {
     offlineUids,
     isOfflineMode,
     shuffle,
+    shuffleMode,
+    smartTrackUids,
+    smartShuffleLoading,
     repeat,
     toggleShuffle,
     cycleRepeat,
@@ -25,6 +28,8 @@ export default function QueueModal() {
     removeFromQueue,
     clearUpcomingQueue,
   } = usePlayer();
+
+  const isSmartMode = shuffleMode === 'smart';
 
   return (
     <AmbientBackdrop>
@@ -42,15 +47,23 @@ export default function QueueModal() {
         <View style={styles.modeBar}>
           <Pressable
             onPress={toggleShuffle}
-            style={[styles.modePill, shuffle && styles.modePillActive]}
+            style={[
+              styles.modePill,
+              shuffle && styles.modePillActive,
+              isSmartMode && styles.modePillSmart,
+            ]}
           >
-            <Ionicons
-              name="shuffle"
-              size={15}
-              color={shuffle ? LumeTheme.inkDark : '#FFFFFF'}
-            />
+            {isSmartMode && smartShuffleLoading ? (
+              <ActivityIndicator size="small" color={LumeTheme.inkDark} />
+            ) : (
+              <Ionicons
+                name={isSmartMode ? 'sparkles' : 'shuffle'}
+                size={15}
+                color={shuffle ? LumeTheme.inkDark : '#FFFFFF'}
+              />
+            )}
             <Text style={[styles.modeText, shuffle && styles.modeTextActive]}>
-              {shuffle ? 'Acak Aktif' : 'Acak Lagu'}
+              {isSmartMode ? 'Smart Shuffle' : shuffle ? 'Acak Aktif' : 'Acak Lagu'}
             </Text>
           </Pressable>
 
@@ -86,10 +99,16 @@ export default function QueueModal() {
           renderItem={({ item: track, index: idx }) => {
             const active = idx === queueIndex;
             const unavailable = isOfflineMode && !isTrackPlayableOffline(track, offlineUids);
+            const isSmart = smartTrackUids.has(track.uid);
             return (
               <Pressable
                 onPress={() => void jumpToQueueIndex(idx)}
-                style={[styles.row, active && styles.activeRow, unavailable && styles.rowOffline]}
+                style={[
+                  styles.row,
+                  active && styles.activeRow,
+                  isSmart && !active && styles.smartRow,
+                  unavailable && styles.rowOffline,
+                ]}
               >
                 <Text style={[styles.idx, active && styles.idxActive]}>
                   {active ? '▶' : String(idx + 1).padStart(2, '0')}
@@ -102,16 +121,28 @@ export default function QueueModal() {
                   iconColor="rgba(255,255,255,0.7)"
                 />
                 <View style={{ flex: 1 }}>
-                  <Text
-                    style={[styles.trackTitle, active && styles.trackTitleActive]}
-                    numberOfLines={1}
-                  >
-                    {track.title}
-                  </Text>
+                  <View style={styles.titleLine}>
+                    <Text
+                      style={[styles.trackTitle, active && styles.trackTitleActive]}
+                      numberOfLines={1}
+                    >
+                      {track.title}
+                    </Text>
+                    {isSmart && (
+                      <Ionicons
+                        name="sparkles"
+                        size={12}
+                        color={LumeTheme.emerald}
+                        style={{ marginLeft: 5 }}
+                      />
+                    )}
+                  </View>
                   <Text style={styles.trackArtist} numberOfLines={1}>
                     {unavailable
                       ? `Belum diunduh • ${trackArtistDisplay(track)}`
-                      : `${trackArtistDisplay(track)} • ${formatDurationMs(track.duration_ms)}`}
+                      : isSmart
+                        ? `Smart Shuffle • ${trackArtistDisplay(track)} • ${formatDurationMs(track.duration_ms)}`
+                        : `${trackArtistDisplay(track)} • ${formatDurationMs(track.duration_ms)}`}
                   </Text>
                 </View>
                 {!active && (
@@ -214,6 +245,18 @@ const styles = StyleSheet.create({
     backgroundColor: '#FFFFFF',
     borderColor: '#FFFFFF',
   },
+  modePillSmart: {
+    backgroundColor: LumeTheme.emerald,
+    borderColor: LumeTheme.emerald,
+  },
+  smartRow: {
+    borderColor: 'rgba(16, 185, 129, 0.26)',
+    backgroundColor: 'rgba(16, 185, 129, 0.08)',
+  },
+  titleLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
   modeText: {
     color: '#FFFFFF',
     fontSize: 12.5,
@@ -274,6 +317,7 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 14,
     fontWeight: '600',
+    flexShrink: 1,
   },
   trackTitleActive: {
     fontWeight: '800',

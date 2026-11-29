@@ -25,6 +25,8 @@ const SEARCH_CACHE_MAX_ENTRIES: usize = 64;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const CATALOG_CACHE_MAX_ENTRIES: usize = 32;
 const CHARTS_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
+const RADIO_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
+const RADIO_CACHE_MAX_ENTRIES: usize = 64;
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const YOUTUBE_SW_JS_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
 const VISIONOS_USER_AGENT: &str =
@@ -610,6 +612,7 @@ pub struct YouTubeMusicProvider {
     album_cache: Arc<TtlCache<AlbumDetail>>,
     playlist_cache: Arc<TtlCache<RemotePlaylistDetail>>,
     charts_cache: Arc<TtlCache<Vec<Track>>>,
+    radio_cache: Arc<TtlCache<Vec<Track>>>,
 }
 
 impl YouTubeMusicProvider {
@@ -643,6 +646,7 @@ impl YouTubeMusicProvider {
             album_cache: Arc::new(TtlCache::new(CATALOG_CACHE_TTL, CATALOG_CACHE_MAX_ENTRIES)),
             playlist_cache: Arc::new(TtlCache::new(SEARCH_CACHE_TTL, CATALOG_CACHE_MAX_ENTRIES)),
             charts_cache: Arc::new(TtlCache::new(CHARTS_CACHE_TTL, 4)),
+            radio_cache: Arc::new(TtlCache::new(RADIO_CACHE_TTL, RADIO_CACHE_MAX_ENTRIES)),
         })
     }
 
@@ -1533,6 +1537,50 @@ impl YouTubeMusicProvider {
             self.charts_cache.put(cache_key.to_string(), fallback.clone());
         }
         Ok(fallback)
+    }
+
+    /// Fetches a YouTube Music AutoMix / Radio recommendation queue (`RDAMVM<video_id>`)
+    /// seeded from a single YouTube video ID, cached in memory for 20 minutes.
+    pub async fn fetch_track_radio(
+        &self,
+        video_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Track>, CoreError> {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        if let Some(cached) = self.radio_cache.get(trimmed) {
+            return Ok(cached.into_iter().take(limit).collect());
+        }
+
+        let client = self.client.clone();
+        let vid_owned = trimmed.to_string();
+        let page = run_rustypipe_safe("YouTube Music radio load failed", async move {
+            client.query().music_radio_track(&vid_owned).await
+        })
+        .await?;
+
+        let mut tracks = Vec::with_capacity(page.items.len());
+        let mut seen = std::collections::HashSet::with_capacity(page.items.len());
+        for item in page.items {
+            if item.id.trim().is_empty() || item.id.trim() == trimmed {
+                continue;
+            }
+            let mapped = map_track_item(item);
+            if mapped.title.trim().is_empty() {
+                continue;
+            }
+            if seen.insert(mapped.uid.clone()) {
+                tracks.push(mapped);
+            }
+        }
+
+        if !tracks.is_empty() {
+            self.radio_cache.put(trimmed.to_string(), tracks.clone());
+        }
+        Ok(tracks.into_iter().take(limit).collect())
     }
 }
 
