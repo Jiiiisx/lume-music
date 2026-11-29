@@ -8,7 +8,9 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { AppState } from 'react-native';
 import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from 'expo-audio';
+import { File as ExpoFile, Paths } from 'expo-file-system';
 import * as Haptics from 'expo-haptics';
 import * as SecureStore from 'expo-secure-store';
 import { LumeCore } from '../../modules/lume-core';
@@ -98,6 +100,33 @@ function fisherYatesShuffle<T>(items: T[]): T[] {
   return arr;
 }
 
+export type SleepTimerMode = 'off' | 'minutes' | 'end_of_track';
+
+export interface TrackMenuContext {
+  playlistId: string;
+  position: number;
+  playlistName: string;
+  onRemoved?: () => void;
+}
+
+interface PersistedSession {
+  currentTrack: Track | null;
+  queue: Track[];
+  originalQueue: Track[];
+  queueIndex: number;
+  positionMs: number;
+  shuffle: boolean;
+  repeat: RepeatMode;
+}
+
+const PREFETCH_TTL_MS = 12 * 60 * 1000;
+const PREFETCH_MIN_PLAYED_MS = 12_000;
+const MAX_PERSISTED_QUEUE = 250;
+
+function getSessionFile(): ExpoFile {
+  return new ExpoFile(Paths.document, 'lume_session_v1.json');
+}
+
 interface PlayerContextValue {
   currentTrack: Track | null;
   currentStream: PlayableStreamDto | null;
@@ -107,11 +136,14 @@ interface PlayerContextValue {
   isBuffering: boolean;
   shuffle: boolean;
   repeat: RepeatMode;
+  sleepTimerMode: SleepTimerMode;
+  sleepTimerEndMs: number | null;
   lyrics: LyricsData | null;
   lyricsLoading: boolean;
   likedTracks: Track[];
   likedUids: Set<string>;
   playlists: Playlist[];
+  playlistOfflineCounts: Record<string, number>;
   offlineUids: Set<string>;
   downloadingUids: Set<string>;
   offlineEntries: OfflineEntryDto[];
@@ -120,6 +152,7 @@ interface PlayerContextValue {
   palette: DynamicPaletteDto;
   dynamicThemeEnabled: boolean;
   menuTrack: Track | null;
+  menuTrackContext: TrackMenuContext | null;
   errorMessage: string | null;
   playTrack: (
     track: Track,
@@ -139,6 +172,9 @@ interface PlayerContextValue {
   seekToMs: (ms: number) => Promise<void>;
   toggleShuffle: () => void;
   cycleRepeat: () => void;
+  setSleepTimerMinutes: (minutes: number) => void;
+  setSleepTimerEndOfTrack: () => void;
+  cancelSleepTimer: () => void;
   toggleLikeCurrent: () => Promise<void>;
   toggleLikeTrack: (track: Track) => Promise<boolean>;
   refreshLibraryState: () => Promise<void>;
@@ -150,7 +186,7 @@ interface PlayerContextValue {
   refreshOfflineCache: () => Promise<void>;
   refreshLyrics: () => Promise<void>;
   setDynamicThemeEnabled: (enabled: boolean) => Promise<void>;
-  openTrackMenu: (track: Track) => void;
+  openTrackMenu: (track: Track, context?: TrackMenuContext) => void;
   closeTrackMenu: () => void;
   clearError: () => void;
 }
@@ -170,10 +206,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const [isBuffering, setIsBuffering] = useState(false);
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState<RepeatMode>('all');
+  const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off');
+  const [sleepTimerEndMs, setSleepTimerEndMs] = useState<number | null>(null);
   const [lyrics, setLyrics] = useState<LyricsData | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [likedTracks, setLikedTracks] = useState<Track[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
+  const [playlistOfflineCounts, setPlaylistOfflineCounts] = useState<Record<string, number>>({});
   const [offlineEntries, setOfflineEntries] = useState<OfflineEntryDto[]>([]);
   const [offlineBytes, setOfflineBytes] = useState(0);
   const [downloadingUids, setDownloadingUids] = useState<Set<string>>(new Set());
@@ -183,6 +222,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const [palette, setPalette] = useState<DynamicPaletteDto>(DEFAULT_PALETTE);
   const [dynamicThemeEnabled, setDynamicThemeEnabledState] = useState(true);
   const [menuTrack, setMenuTrack] = useState<Track | null>(null);
+  const [menuTrackContext, setMenuTrackContext] = useState<TrackMenuContext | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const queueRef = useRef(queue);
@@ -190,20 +230,53 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const queueIndexRef = useRef(queueIndex);
   const shuffleRef = useRef(shuffle);
   const repeatRef = useRef(repeat);
+  const sleepTimerModeRef = useRef<SleepTimerMode>(sleepTimerMode);
+  const sleepTimerEndMsRef = useRef<number | null>(sleepTimerEndMs);
   const isPlayingRef = useRef(isPlaying);
   const isBufferingRef = useRef(isBuffering);
   const currentTrackRef = useRef(currentTrack);
+  const currentStreamRef = useRef<PlayableStreamDto | null>(currentStream);
   const effectiveDurationRef = useRef(0);
   const dynamicThemeEnabledRef = useRef(dynamicThemeEnabled);
+  const prefetchCacheRef = useRef<
+    Map<string, { stream: PlayableStreamDto; expiresAtMs: number }>
+  >(new Map());
+  const prefetchedForGenRef = useRef(-1);
+  const sessionRestoredRef = useRef(false);
 
   queueRef.current = queue;
   queueIndexRef.current = queueIndex;
   shuffleRef.current = shuffle;
   repeatRef.current = repeat;
+  sleepTimerModeRef.current = sleepTimerMode;
+  sleepTimerEndMsRef.current = sleepTimerEndMs;
   isPlayingRef.current = isPlaying;
   isBufferingRef.current = isBuffering;
   currentTrackRef.current = currentTrack;
+  currentStreamRef.current = currentStream;
   dynamicThemeEnabledRef.current = dynamicThemeEnabled;
+
+  const persistSessionNow = useCallback(() => {
+    if (!sessionRestoredRef.current) return;
+    try {
+      const payload: PersistedSession = {
+        currentTrack: currentTrackRef.current,
+        queue: queueRef.current.slice(0, MAX_PERSISTED_QUEUE),
+        originalQueue: originalQueueRef.current.slice(0, MAX_PERSISTED_QUEUE),
+        queueIndex: queueIndexRef.current,
+        positionMs: progressStore.snapshot.positionMs,
+        shuffle: shuffleRef.current,
+        repeat: repeatRef.current,
+      };
+      const file = getSessionFile();
+      if (!file.exists) {
+        file.create({ overwrite: true });
+      }
+      void file.write(JSON.stringify(payload)).catch(() => {});
+    } catch {
+      // Best-effort session persistence.
+    }
+  }, []);
 
   const likedUids = useMemo(
     () => new Set(likedTracks.map((t) => t.uid)),
@@ -218,12 +291,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const refreshOfflineCache = useCallback(async () => {
     if (!LumeCore.isAvailable()) return;
     try {
-      const [entries, bytes] = await Promise.all([
+      const [entries, bytes, counts] = await Promise.all([
         LumeCore.listOfflineTracks(),
         LumeCore.offlineStorageBytes(),
+        LumeCore.listPlaylistOfflineCounts().catch(() => ({})),
       ]);
       setOfflineEntries(entries);
       setOfflineBytes(bytes);
+      setPlaylistOfflineCounts(counts);
     } catch {
       // Non-fatal on cold start.
     }
@@ -232,12 +307,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const refreshLibraryState = useCallback(async () => {
     if (!LumeCore.isAvailable()) return;
     try {
-      const [liked, pls] = await Promise.all([
+      const [liked, pls, counts] = await Promise.all([
         LumeCore.listLikedTracks(),
         LumeCore.listPlaylists(),
+        LumeCore.listPlaylistOfflineCounts().catch(() => ({})),
       ]);
       setLikedTracks(liked);
       setPlaylists(pls);
+      setPlaylistOfflineCounts(counts);
     } catch {
       // Non-fatal on cold start.
     }
@@ -275,17 +352,19 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       track: Track,
       newQueue?: Track[],
       explicitIndex?: number,
-      forceRematch = false
+      forceRematch = false,
+      initialSeekMs = 0
     ) => {
       const gen = ++loadGenRef.current;
       finishedHandledForGenRef.current = -1;
+      prefetchedForGenRef.current = -1;
       setErrorMessage(null);
       setCurrentTrack(track);
       currentTrackRef.current = track;
       setIsBuffering(true);
       isBufferingRef.current = true;
       effectiveDurationRef.current = track.duration_ms;
-      publishProgress(0, track.duration_ms);
+      publishProgress(initialSeekMs, track.duration_ms);
       setLyrics(null);
 
       if (newQueue) {
@@ -352,10 +431,18 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       }
 
       try {
-        const resolved = await LumeCore.resolvePlayableTrack(track, forceRematch);
+        let resolved: PlayableStreamDto;
+        const cached = !forceRematch ? prefetchCacheRef.current.get(track.uid) : undefined;
+        if (cached && cached.expiresAtMs > Date.now()) {
+          resolved = cached.stream;
+          prefetchCacheRef.current.delete(track.uid);
+        } else {
+          resolved = await LumeCore.resolvePlayableTrack(track, forceRematch);
+        }
         if (gen !== loadGenRef.current) return;
 
         setCurrentStream(resolved);
+        currentStreamRef.current = resolved;
         const player = playerRef.current;
         if (player) {
           player.replace({ uri: resolved.uri });
@@ -375,8 +462,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
               showSeekBackward: false,
             }
           );
+          if (initialSeekMs > 1500) {
+            await player.seekTo(initialSeekMs / 1000).catch(() => {});
+          }
           player.play();
         }
+        persistSessionNow();
 
         // Best-effort history & lyrics fetch without blocking audio start.
         LumeCore.recordPlayHistory(track).catch(() => {});
@@ -402,11 +493,42 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         );
       }
     },
-    [updateDynamicPalette]
+    [persistSessionNow, updateDynamicPalette]
   );
+
+  const cancelSleepTimer = useCallback(() => {
+    sleepTimerModeRef.current = 'off';
+    sleepTimerEndMsRef.current = null;
+    setSleepTimerMode('off');
+    setSleepTimerEndMs(null);
+  }, []);
+
+  const setSleepTimerMinutes = useCallback((minutes: number) => {
+    const endAt = Date.now() + minutes * 60 * 1000;
+    sleepTimerModeRef.current = 'minutes';
+    sleepTimerEndMsRef.current = endAt;
+    setSleepTimerMode('minutes');
+    setSleepTimerEndMs(endAt);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }, []);
+
+  const setSleepTimerEndOfTrack = useCallback(() => {
+    sleepTimerModeRef.current = 'end_of_track';
+    sleepTimerEndMsRef.current = null;
+    setSleepTimerMode('end_of_track');
+    setSleepTimerEndMs(null);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }, []);
 
   const advanceTrack = useCallback(
     async (isAutoFinish: boolean) => {
+      if (isAutoFinish && sleepTimerModeRef.current === 'end_of_track') {
+        playerRef.current?.pause();
+        cancelSleepTimer();
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        return;
+      }
+
       const list = queueRef.current;
       if (list.length === 0) return;
 
@@ -448,7 +570,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
       await loadTrackInternal(list[nextIdx], undefined, nextIdx);
     },
-    [loadTrackInternal]
+    [cancelSleepTimer, loadTrackInternal]
   );
 
   const nextTrack = useCallback(async () => {
@@ -538,6 +660,44 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         effectiveDur > 0 ? Math.min(reportedPosMs, effectiveDur) : reportedPosMs;
       publishProgress(clampedPos, effectiveDurationRef.current);
 
+      // Deferred next-track stream prefetch (matching Desktop's zero-delay Next track).
+      const prefetchThreshold =
+        effectiveDur > 0 ? Math.min(PREFETCH_MIN_PLAYED_MS, effectiveDur * 0.25) : PREFETCH_MIN_PLAYED_MS;
+      if (
+        status.playing &&
+        clampedPos >= prefetchThreshold &&
+        prefetchedForGenRef.current !== loadGenRef.current &&
+        LumeCore.isAvailable()
+      ) {
+        prefetchedForGenRef.current = loadGenRef.current;
+        const list = queueRef.current;
+        const curIdx = queueIndexRef.current;
+        const nextIdx =
+          curIdx + 1 < list.length
+            ? curIdx + 1
+            : repeatRef.current === 'all' && list.length > 1
+              ? 0
+              : -1;
+        const nextCandidate = nextIdx >= 0 ? list[nextIdx] : undefined;
+        if (nextCandidate && nextCandidate.uid !== currentTrackRef.current?.uid) {
+          const existing = prefetchCacheRef.current.get(nextCandidate.uid);
+          if (!existing || existing.expiresAtMs <= Date.now()) {
+            LumeCore.resolvePlayableTrack(nextCandidate, false)
+              .then((stream) => {
+                if (prefetchCacheRef.current.size >= 8) {
+                  const firstKey = prefetchCacheRef.current.keys().next().value;
+                  if (firstKey) prefetchCacheRef.current.delete(firstKey);
+                }
+                prefetchCacheRef.current.set(nextCandidate.uid, {
+                  stream,
+                  expiresAtMs: Date.now() + PREFETCH_TTL_MS,
+                });
+              })
+              .catch(() => {});
+          }
+        }
+      }
+
       if (status.error) {
         setErrorMessage(status.error);
       }
@@ -572,15 +732,92 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     void refreshOfflineCache();
     void refreshLibraryState();
 
+    // Restore last playback session (queue, track, position, shuffle, repeat) on cold launch.
+    void (async () => {
+      try {
+        const file = getSessionFile();
+        if (file.exists) {
+          const raw = await file.text();
+          const saved = JSON.parse(raw) as Partial<PersistedSession>;
+          if (mounted && saved && Array.isArray(saved.queue) && saved.currentTrack) {
+            const restoredQueue = saved.queue;
+            const restoredOrig =
+              Array.isArray(saved.originalQueue) && saved.originalQueue.length > 0
+                ? saved.originalQueue
+                : restoredQueue;
+            const idx =
+              typeof saved.queueIndex === 'number' &&
+              saved.queueIndex >= 0 &&
+              saved.queueIndex < restoredQueue.length
+                ? saved.queueIndex
+                : Math.max(0, restoredQueue.findIndex((t) => t.uid === saved.currentTrack?.uid));
+            queueRef.current = restoredQueue;
+            originalQueueRef.current = restoredOrig;
+            queueIndexRef.current = idx;
+            currentTrackRef.current = saved.currentTrack;
+            shuffleRef.current = Boolean(saved.shuffle);
+            repeatRef.current =
+              saved.repeat === 'off' || saved.repeat === 'one' || saved.repeat === 'all'
+                ? saved.repeat
+                : 'all';
+            effectiveDurationRef.current = saved.currentTrack.duration_ms;
+
+            setQueue(restoredQueue);
+            setQueueIndex(idx);
+            setCurrentTrack(saved.currentTrack);
+            setShuffle(shuffleRef.current);
+            setRepeat(repeatRef.current);
+            publishProgress(
+              Math.max(0, Math.min(saved.positionMs ?? 0, saved.currentTrack.duration_ms)),
+              saved.currentTrack.duration_ms
+            );
+            void updateDynamicPalette(saved.currentTrack.artwork_ref);
+          }
+        }
+      } catch {
+        // Ignore corrupt/missing session file.
+      } finally {
+        sessionRestoredRef.current = true;
+      }
+    })();
+
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'background' || state === 'inactive') {
+        persistSessionNow();
+      }
+    });
+
     return () => {
       mounted = false;
+      appStateSub.remove();
       statusSub.remove();
       unsubRemote();
       player.clearLockScreenControls();
       player.remove();
       playerRef.current = null;
     };
-  }, [advanceTrack, nextTrack, previousTrack, refreshLibraryState, refreshOfflineCache]);
+  }, [
+    advanceTrack,
+    nextTrack,
+    persistSessionNow,
+    previousTrack,
+    refreshLibraryState,
+    refreshOfflineCache,
+    updateDynamicPalette,
+  ]);
+
+  // Countdown tick for Sleep Timer (only runs when minutes timer is active).
+  useEffect(() => {
+    if (sleepTimerMode !== 'minutes' || !sleepTimerEndMs) return;
+    const id = setInterval(() => {
+      if (sleepTimerEndMsRef.current && Date.now() >= sleepTimerEndMsRef.current) {
+        playerRef.current?.pause();
+        cancelSleepTimer();
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [cancelSleepTimer, sleepTimerEndMs, sleepTimerMode]);
 
   const playTrack = useCallback(
     async (
@@ -608,7 +845,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         await loadTrackInternal(track, sourceList, idx, forceRematch);
       }
     },
-    [loadTrackInternal]
+    [cancelSleepTimer, loadTrackInternal]
   );
 
   const playNext = useCallback((track: Track) => {
@@ -687,7 +924,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       if (index < 0 || index >= list.length) return;
       await loadTrackInternal(list[index], undefined, index);
     },
-    [loadTrackInternal]
+    [cancelSleepTimer, loadTrackInternal]
   );
 
   const clearUpcomingQueue = useCallback(() => {
@@ -701,14 +938,25 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
   const togglePlayPause = useCallback(() => {
     const player = playerRef.current;
-    if (!player || !currentTrack) return;
+    const active = currentTrackRef.current;
+    if (!player || !active) return;
     if (player.playing) {
       player.pause();
+      persistSessionNow();
+    } else if (!currentStreamRef.current) {
+      // Cold-restored session: load stream and seek straight to saved position!
+      void loadTrackInternal(
+        active,
+        undefined,
+        queueIndexRef.current >= 0 ? queueIndexRef.current : undefined,
+        false,
+        progressStore.snapshot.positionMs
+      );
     } else {
       player.play();
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-  }, [currentTrack]);
+  }, [loadTrackInternal, persistSessionNow]);
 
   const seekToMs = useCallback(async (ms: number) => {
     const player = playerRef.current;
@@ -1009,8 +1257,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const openTrackMenu = useCallback((track: Track) => setMenuTrack(track), []);
-  const closeTrackMenu = useCallback(() => setMenuTrack(null), []);
+  const openTrackMenu = useCallback((track: Track, context?: TrackMenuContext) => {
+    setMenuTrack(track);
+    setMenuTrackContext(context ?? null);
+  }, []);
+  const closeTrackMenu = useCallback(() => {
+    setMenuTrack(null);
+    setMenuTrackContext(null);
+  }, []);
   const clearError = useCallback(() => setErrorMessage(null), []);
 
   const value = useMemo<PlayerContextValue>(
@@ -1023,11 +1277,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       isBuffering,
       shuffle,
       repeat,
+      sleepTimerMode,
+      sleepTimerEndMs,
       lyrics,
       lyricsLoading,
       likedTracks,
       likedUids,
       playlists,
+      playlistOfflineCounts,
       offlineUids,
       downloadingUids,
       offlineEntries,
@@ -1036,6 +1293,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       palette,
       dynamicThemeEnabled,
       menuTrack,
+      menuTrackContext,
       errorMessage,
       playTrack,
       playNext,
@@ -1050,6 +1308,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       seekToMs,
       toggleShuffle,
       cycleRepeat,
+      setSleepTimerMinutes,
+      setSleepTimerEndOfTrack,
+      cancelSleepTimer,
       toggleLikeCurrent,
       toggleLikeTrack,
       refreshLibraryState,
@@ -1074,11 +1335,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       isBuffering,
       shuffle,
       repeat,
+      sleepTimerMode,
+      sleepTimerEndMs,
       lyrics,
       lyricsLoading,
       likedTracks,
       likedUids,
       playlists,
+      playlistOfflineCounts,
       offlineUids,
       downloadingUids,
       offlineEntries,
@@ -1087,6 +1351,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       palette,
       dynamicThemeEnabled,
       menuTrack,
+      menuTrackContext,
       errorMessage,
       playTrack,
       playNext,
@@ -1101,6 +1366,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       seekToMs,
       toggleShuffle,
       cycleRepeat,
+      setSleepTimerMinutes,
+      setSleepTimerEndOfTrack,
+      cancelSleepTimer,
       toggleLikeCurrent,
       toggleLikeTrack,
       refreshLibraryState,

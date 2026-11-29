@@ -19,6 +19,8 @@ import { usePlayer } from '../../src/context/PlayerContext';
 import { LumeTheme } from '../../src/theme';
 import { type Track, trackArtistDisplay } from '../../src/types';
 
+type ChartProvider = 'ytm' | 'spotify';
+
 function getGreeting(): string {
   const hour = new Date().getHours();
   if (hour < 11) return 'Selamat pagi';
@@ -42,38 +44,52 @@ export default function HomeScreen() {
     clearError,
   } = usePlayer();
 
+  const [chartProvider, setChartProvider] = useState<ChartProvider>('ytm');
   const [indonesia, setIndonesia] = useState(true);
   const [charts, setCharts] = useState<Track[]>([]);
   const [recent, setRecent] = useState<Track[]>([]);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const lastHomeLoadRef = useRef<{ time: number; indonesia: boolean }>({
+  const lastHomeLoadRef = useRef<{ time: number; indonesia: boolean; provider: ChartProvider }>({
     time: 0,
     indonesia: true,
+    provider: 'ytm',
   });
 
   const loadHome = useCallback(
     async (forceRefresh = false) => {
       if (!LumeCore.isAvailable()) return;
       const now = Date.now();
-      if (
-        !forceRefresh &&
-        charts.length > 0 &&
+      const sameParams =
         lastHomeLoadRef.current.indonesia === indonesia &&
-        now - lastHomeLoadRef.current.time < 5000
-      ) {
+        lastHomeLoadRef.current.provider === chartProvider;
+      if (!forceRefresh && charts.length > 0 && sameParams && now - lastHomeLoadRef.current.time < 5000) {
         return;
       }
-      if (!forceRefresh && charts.length === 0) setLoading(true);
+      if (!forceRefresh && (!sameParams || charts.length === 0)) setLoading(true);
       try {
         const [rec, chartTracks] = await Promise.all([
           LumeCore.listRecentTracks(12),
-          LumeCore.getCharts(indonesia, 25, forceRefresh),
+          chartProvider === 'spotify'
+            ? LumeCore.getSpotifyCharts(indonesia, 25, forceRefresh)
+            : LumeCore.getCharts(indonesia, 25, forceRefresh),
         ]);
-        lastHomeLoadRef.current = { time: Date.now(), indonesia };
+        lastHomeLoadRef.current = { time: Date.now(), indonesia, provider: chartProvider };
         setRecent(rec);
         setCharts(chartTracks);
         void refreshLibraryState();
+
+        // Enrich missing 640x640 HD covers for Spotify Top 50 tracks in the background.
+        if (chartProvider === 'spotify' && chartTracks.length > 0) {
+          LumeCore.enrichSpotifyArtwork(chartTracks, 25)
+            .then((map) => {
+              if (Object.keys(map).length === 0) return;
+              setCharts((prev) =>
+                prev.map((t) => (map[t.uid] ? { ...t, artwork_ref: map[t.uid] } : t))
+              );
+            })
+            .catch(() => {});
+        }
       } catch {
         // Offline tracks remain accessible even without network.
       } finally {
@@ -81,7 +97,7 @@ export default function HomeScreen() {
         setRefreshing(false);
       }
     },
-    [charts.length, indonesia, refreshLibraryState]
+    [chartProvider, charts.length, indonesia, refreshLibraryState]
   );
 
   useFocusEffect(
@@ -93,7 +109,7 @@ export default function HomeScreen() {
   const subtitleText =
     offlineEntries.length > 0
       ? `${getGreeting()} • ${offlineEntries.length} lagu siap offline`
-      : `${getGreeting()} • YouTube Music & Offline`;
+      : `${getGreeting()} • YouTube Music & Spotify`;
 
   return (
     <AmbientBackdrop>
@@ -213,7 +229,7 @@ export default function HomeScreen() {
             </View>
           )}
 
-          {/* Trending Charts inside Frosted Glass Surface with Ranked Rows */}
+          {/* Trending Charts: YouTube Music + Spotify Top 50 (matching Desktop Home) */}
           <View style={styles.section}>
             <View style={styles.sectionHeader}>
               <Text style={styles.sectionTitle}>Trending Charts</Text>
@@ -235,6 +251,48 @@ export default function HomeScreen() {
                   </Text>
                 </Pressable>
               </View>
+            </View>
+
+            <View style={styles.providerRow}>
+              <Pressable
+                onPress={() => setChartProvider('ytm')}
+                style={[styles.providerChip, chartProvider === 'ytm' && styles.providerChipActive]}
+              >
+                <Ionicons
+                  name="play-circle"
+                  size={14}
+                  color={chartProvider === 'ytm' ? LumeTheme.inkDark : LumeTheme.textSecondary}
+                />
+                <Text
+                  style={[
+                    styles.providerText,
+                    chartProvider === 'ytm' && styles.providerTextActive,
+                  ]}
+                >
+                  YouTube Music
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setChartProvider('spotify')}
+                style={[
+                  styles.providerChip,
+                  chartProvider === 'spotify' && styles.providerChipActive,
+                ]}
+              >
+                <Ionicons
+                  name="disc"
+                  size={14}
+                  color={chartProvider === 'spotify' ? LumeTheme.inkDark : LumeTheme.spotify}
+                />
+                <Text
+                  style={[
+                    styles.providerText,
+                    chartProvider === 'spotify' && styles.providerTextActive,
+                  ]}
+                >
+                  Spotify Top 50
+                </Text>
+              </Pressable>
             </View>
 
             {loading ? (
@@ -364,7 +422,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 18,
-    marginBottom: 12,
+    marginBottom: 10,
   },
   sectionTitle: {
     color: '#FFFFFF',
@@ -376,6 +434,36 @@ const styles = StyleSheet.create({
     color: LumeTheme.textMuted,
     fontSize: 12,
     fontWeight: '600',
+  },
+  providerRow: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingHorizontal: 18,
+    marginBottom: 12,
+  },
+  providerChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 13,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.13)',
+  },
+  providerChipActive: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#FFFFFF',
+  },
+  providerText: {
+    color: LumeTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  providerTextActive: {
+    color: LumeTheme.inkDark,
+    fontWeight: '800',
   },
   recentCarousel: {
     paddingHorizontal: 18,

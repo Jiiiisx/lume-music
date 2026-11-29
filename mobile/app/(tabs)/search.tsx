@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
@@ -54,53 +54,83 @@ export default function SearchScreen() {
   const [playlists, setPlaylists] = useState<RemotePlaylistSummary[]>([]);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const searchSeqRef = useRef(0);
+  const lastExecutedKeyRef = useRef('');
 
-  const runSearch = async (overrideSource?: SourceFilter, overrideQuery?: string) => {
-    const trimmed = (overrideQuery ?? query).trim();
-    if (!trimmed) return;
-    const activeSource = overrideSource ?? sourceFilter;
-    setSearching(true);
-    setError(null);
-    try {
-      const nextTracks: Track[] = [];
-      const nextArtists: ArtistSummary[] = [];
-      const nextPlaylists: RemotePlaylistSummary[] = [];
+  const runSearch = useCallback(
+    async (overrideSource?: SourceFilter, overrideQuery?: string) => {
+      const trimmed = (overrideQuery ?? query).trim();
+      if (!trimmed) return;
+      const activeSource = overrideSource ?? sourceFilter;
+      const key = `${activeSource}::${trimmed.toLowerCase()}`;
+      lastExecutedKeyRef.current = key;
+      const seq = ++searchSeqRef.current;
 
-      if (activeSource === 'all' || activeSource === 'youtube') {
-        const ytm = await LumeCore.searchYtm(trimmed, 25);
-        nextTracks.push(...ytm.tracks);
-        nextArtists.push(...ytm.artists);
-        nextPlaylists.push(...ytm.playlists);
-      }
+      setSearching(true);
+      setError(null);
+      try {
+        const nextTracks: Track[] = [];
+        const nextArtists: ArtistSummary[] = [];
+        const nextPlaylists: RemotePlaylistSummary[] = [];
 
-      if (activeSource === 'all' || activeSource === 'local') {
-        const local = await LumeCore.searchLocalTracks(trimmed);
-        nextTracks.push(...local);
-      }
+        if (activeSource === 'all' || activeSource === 'youtube') {
+          const ytm = await LumeCore.searchYtm(trimmed, 25);
+          nextTracks.push(...ytm.tracks);
+          nextArtists.push(...ytm.artists);
+          nextPlaylists.push(...ytm.playlists);
+        }
 
-      if (activeSource === 'spotify' || activeSource === 'all') {
-        try {
-          const token = await ensureFreshSpotifyToken();
-          const sp = await LumeCore.searchSpotifyCatalog(token.access_token, trimmed, 15);
-          nextTracks.push(...sp.tracks);
-          nextArtists.push(...sp.artists);
-          nextPlaylists.push(...sp.playlists);
-        } catch (spErr) {
-          if (activeSource === 'spotify') {
-            throw spErr;
+        if (activeSource === 'all' || activeSource === 'local') {
+          const local = await LumeCore.searchLocalTracks(trimmed);
+          nextTracks.push(...local);
+        }
+
+        if (activeSource === 'spotify' || activeSource === 'all') {
+          try {
+            const token = await ensureFreshSpotifyToken();
+            const sp = await LumeCore.searchSpotifyCatalog(token.access_token, trimmed, 15);
+            nextTracks.push(...sp.tracks);
+            nextArtists.push(...sp.artists);
+            nextPlaylists.push(...sp.playlists);
+          } catch (spErr) {
+            if (activeSource === 'spotify') {
+              throw spErr;
+            }
           }
         }
-      }
 
-      setTracks(nextTracks);
-      setArtists(nextArtists);
-      setPlaylists(nextPlaylists);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSearching(false);
+        if (seq !== searchSeqRef.current) return;
+        setTracks(nextTracks);
+        setArtists(nextArtists);
+        setPlaylists(nextPlaylists);
+      } catch (err) {
+        if (seq !== searchSeqRef.current) return;
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (seq === searchSeqRef.current) {
+          setSearching(false);
+        }
+      }
+    },
+    [query, sourceFilter]
+  );
+
+  // Live debounced search matching Desktop (600ms after typing 3+ chars; Enter still searches immediately).
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length === 0) {
+      lastExecutedKeyRef.current = '';
+      return;
     }
-  };
+    if (trimmed.length < 3) return;
+    const key = `${sourceFilter}::${trimmed.toLowerCase()}`;
+    if (key === lastExecutedKeyRef.current) return;
+
+    const timer = setTimeout(() => {
+      void runSearch(sourceFilter, trimmed);
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [query, sourceFilter, runSearch]);
 
   const hasResults = tracks.length > 0 || artists.length > 0 || playlists.length > 0;
   const showSongs = categoryFilter === 'all' || categoryFilter === 'songs';
@@ -127,11 +157,14 @@ export default function SearchScreen() {
             {query.length > 0 && (
               <Pressable
                 onPress={() => {
+                  searchSeqRef.current++;
+                  lastExecutedKeyRef.current = '';
                   setQuery('');
                   setTracks([]);
                   setArtists([]);
                   setPlaylists([]);
                   setError(null);
+                  setSearching(false);
                 }}
                 hitSlop={8}
               >
@@ -143,6 +176,7 @@ export default function SearchScreen() {
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
+            style={{ flexGrow: 0 }}
             contentContainerStyle={styles.chipRow}
           >
             {(['all', 'youtube', 'spotify', 'local'] as SourceFilter[]).map((src) => {
@@ -173,6 +207,7 @@ export default function SearchScreen() {
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
+            style={{ flexGrow: 0 }}
             contentContainerStyle={styles.chipRow}
           >
             {(['all', 'songs', 'artists', 'playlists'] as CategoryFilter[]).map((cat) => {
@@ -219,7 +254,7 @@ export default function SearchScreen() {
                 </View>
                 <Text style={styles.emptyHeading}>Jelajahi Musik Favorit</Text>
                 <Text style={styles.emptyText}>
-                  Cari lagu, artis, album, atau playlist dari YouTube Music, Spotify, dan file lokal HP kamu.
+                  Ketik minimal 3 huruf untuk pencarian langsung dari YouTube Music, Spotify, dan file lokal HP kamu.
                 </Text>
 
                 <View style={styles.promptWrap}>
@@ -254,11 +289,12 @@ export default function SearchScreen() {
                   {artists.map((artist) => (
                     <Pressable
                       key={`${artist.source}-${artist.id}`}
-                      onPress={() => {
-                        if (artist.source === 'YouTubeMusic') {
-                          router.push({ pathname: '/artist/[id]', params: { id: artist.id } });
-                        }
-                      }}
+                      onPress={() =>
+                        router.push({
+                          pathname: '/artist/[id]',
+                          params: { id: artist.id, source: artist.source },
+                        })
+                      }
                       style={styles.artistCard}
                     >
                       {artist.avatar_url ? (
@@ -271,11 +307,9 @@ export default function SearchScreen() {
                       <Text style={styles.cardName} numberOfLines={1}>
                         {artist.name}
                       </Text>
-                      {artist.subtitle && (
-                        <Text style={styles.cardSub} numberOfLines={1}>
-                          {artist.subtitle}
-                        </Text>
-                      )}
+                      <Text style={styles.cardSub} numberOfLines={1}>
+                        {artist.subtitle ?? (artist.source === 'Spotify' ? 'Spotify' : 'YouTube Music')}
+                      </Text>
                     </Pressable>
                   ))}
                 </ScrollView>
@@ -313,14 +347,12 @@ export default function SearchScreen() {
                   {playlists.map((pl) => (
                     <Pressable
                       key={`${pl.source}-${pl.id}`}
-                      onPress={() => {
-                        if (pl.source === 'YouTubeMusic') {
-                          router.push({
-                            pathname: '/remote-playlist/[id]',
-                            params: { id: pl.id },
-                          });
-                        }
-                      }}
+                      onPress={() =>
+                        router.push({
+                          pathname: '/remote-playlist/[id]',
+                          params: { id: pl.id, source: pl.source },
+                        })
+                      }
                       style={styles.plCard}
                     >
                       {pl.cover_url ? (

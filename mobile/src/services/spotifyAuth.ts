@@ -81,7 +81,7 @@ export async function ensureFreshSpotifyToken(): Promise<SpotifyTokenSet> {
   const clientId = await loadSpotifyClientId();
   const current = await loadSpotifyTokenSet();
   if (!clientId || !current) {
-    throw new Error('Spotify belum terhubung. Hubungkan dulu di tab Library.');
+    throw new Error('Spotify belum terhubung. Hubungkan dulu di halaman Settings.');
   }
 
   const nowSec = Math.floor(Date.now() / 1000);

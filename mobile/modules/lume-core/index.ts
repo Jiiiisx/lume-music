@@ -2,6 +2,7 @@ import { requireOptionalNativeModule, EventSubscription } from 'expo-modules-cor
 import type {
   AlbumDetail,
   ArtistProfile,
+  ArtistSummary,
   DynamicPaletteDto,
   HealthCheckDto,
   LyricsData,
@@ -61,6 +62,14 @@ interface NativeLumeCoreModule {
   rematchSpotifyTrack(spotifyTrackId: string, ytVideoId: string): Promise<void>;
   extractPalette(artworkRef: string): Promise<string>;
   enrichSpotifyArtwork(tracksJson: string, maxBatch: number): Promise<string>;
+  listPlaylistOfflineCounts(): Promise<string>;
+  getSpotifyCharts(indonesia: boolean, limit: number, forceRefresh: boolean): Promise<string>;
+  getSpotifyArtistProfile(artistId: string): Promise<string>;
+  getSpotifyAlbumDetail(albumId: string): Promise<string>;
+  getSpotifyRemotePlaylistDetail(playlistIdOrUrl: string): Promise<string>;
+  resolveArtistByName(artistName: string): Promise<string>;
+  setKeepScreenAwake(enabled: boolean): void;
+  showAudioRoutePicker(): void;
   enableRemoteTrackCommands(): void;
   addListener(
     eventName: 'onRemoteNextTrack' | 'onRemotePreviousTrack',
@@ -290,6 +299,46 @@ export const LumeCore = {
     return JSON.parse(
       await ensureNative().enrichSpotifyArtwork(JSON.stringify(tracks), maxBatch)
     ) as Record<string, string>;
+  },
+
+  async listPlaylistOfflineCounts(): Promise<Record<string, number>> {
+    return JSON.parse(await ensureNative().listPlaylistOfflineCounts()) as Record<string, number>;
+  },
+
+  async getSpotifyCharts(
+    indonesia: boolean,
+    limit = 25,
+    forceRefresh = false
+  ): Promise<Track[]> {
+    return JSON.parse(
+      await ensureNative().getSpotifyCharts(indonesia, limit, forceRefresh)
+    ) as Track[];
+  },
+
+  async getSpotifyArtistProfile(artistId: string): Promise<ArtistProfile> {
+    return JSON.parse(await ensureNative().getSpotifyArtistProfile(artistId)) as ArtistProfile;
+  },
+
+  async getSpotifyAlbumDetail(albumId: string): Promise<AlbumDetail> {
+    return JSON.parse(await ensureNative().getSpotifyAlbumDetail(albumId)) as AlbumDetail;
+  },
+
+  async getSpotifyRemotePlaylistDetail(playlistIdOrUrl: string): Promise<RemotePlaylistDetail> {
+    return JSON.parse(
+      await ensureNative().getSpotifyRemotePlaylistDetail(playlistIdOrUrl)
+    ) as RemotePlaylistDetail;
+  },
+
+  async resolveArtistByName(artistName: string): Promise<ArtistSummary | null> {
+    return JSON.parse(await ensureNative().resolveArtistByName(artistName)) as ArtistSummary | null;
+  },
+
+  setKeepScreenAwake(enabled: boolean): void {
+    native?.setKeepScreenAwake(enabled);
+  },
+
+  showAudioRoutePicker(): void {
+    native?.showAudioRoutePicker();
   },
 
   subscribeRemoteCommands(onNext: () => void, onPrev: () => void): () => void {

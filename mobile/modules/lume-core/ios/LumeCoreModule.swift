@@ -1,12 +1,15 @@
+import AVKit
 import ExpoModulesCore
 import Foundation
 import MediaPlayer
+import UIKit
 
 public class LumeCoreModule: Module {
   private var coreInstance: LumeMobileCore?
   private let coreLock = NSLock()
   private let workerQueue = DispatchQueue(label: "com.lumemusic.core.worker", qos: .userInitiated, attributes: .concurrent)
   private var remoteCommandsConfigured = false
+  private var routePickerView: AVRoutePickerView?
 
   private func getCore() throws -> LumeMobileCore {
     coreLock.lock()
@@ -78,6 +81,39 @@ public class LumeCoreModule: Module {
     Name("LumeCore")
 
     Events("onRemoteNextTrack", "onRemotePreviousTrack")
+
+    Function("setKeepScreenAwake") { (enabled: Bool) in
+      DispatchQueue.main.async {
+        UIApplication.shared.isIdleTimerDisabled = enabled
+      }
+    }
+
+    Function("showAudioRoutePicker") {
+      DispatchQueue.main.async {
+        let picker: AVRoutePickerView
+        if let existing = self.routePickerView {
+          picker = existing
+        } else {
+          let created = AVRoutePickerView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
+          created.prioritizesVideoDevices = false
+          self.routePickerView = created
+          picker = created
+        }
+        if picker.superview == nil {
+          let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }
+          window?.addSubview(picker)
+        }
+        for subview in picker.subviews {
+          if let btn = subview as? UIButton {
+            btn.sendActions(for: .touchUpInside)
+            break
+          }
+        }
+      }
+    }
 
     Function("enableRemoteTrackCommands") {
       DispatchQueue.main.async {
@@ -344,6 +380,43 @@ public class LumeCoreModule: Module {
       let cap = UInt32(max(1, min(maxBatch, 48)))
       self.runAsync(promise) { core in
         try core.enrichSpotifyArtworkJson(tracksJson: tracksJson, maxBatch: cap)
+      }
+    }
+
+    AsyncFunction("listPlaylistOfflineCounts") { (promise: Promise) in
+      self.runAsync(promise) { core in
+        try core.listPlaylistOfflineCountsJson()
+      }
+    }
+
+    AsyncFunction("getSpotifyCharts") { (indonesia: Bool, limit: Int, forceRefresh: Bool, promise: Promise) in
+      let cap = UInt32(max(1, min(limit, 50)))
+      self.runAsync(promise) { core in
+        try core.getSpotifyChartsJson(indonesia: indonesia, limit: cap, forceRefresh: forceRefresh)
+      }
+    }
+
+    AsyncFunction("getSpotifyArtistProfile") { (artistId: String, promise: Promise) in
+      self.runAsync(promise) { core in
+        try core.getSpotifyArtistProfileJson(artistId: artistId)
+      }
+    }
+
+    AsyncFunction("getSpotifyAlbumDetail") { (albumId: String, promise: Promise) in
+      self.runAsync(promise) { core in
+        try core.getSpotifyAlbumDetailJson(albumId: albumId)
+      }
+    }
+
+    AsyncFunction("getSpotifyRemotePlaylistDetail") { (playlistIdOrUrl: String, promise: Promise) in
+      self.runAsync(promise) { core in
+        try core.getSpotifyRemotePlaylistDetailJson(playlistIdOrUrl: playlistIdOrUrl)
+      }
+    }
+
+    AsyncFunction("resolveArtistByName") { (artistName: String, promise: Promise) in
+      self.runAsync(promise) { core in
+        try core.resolveArtistByNameJson(artistName: artistName)
       }
     }
   }

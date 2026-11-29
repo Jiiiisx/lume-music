@@ -1,5 +1,5 @@
-import React from 'react';
-import { Alert, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useMemo, useState } from 'react';
+import { Alert, FlatList, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
@@ -8,7 +8,7 @@ import { BatchDownloadBanner } from '../../src/components/BatchDownloadBanner';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
 import { LumeTheme } from '../../src/theme';
-import { formatBytes } from '../../src/types';
+import { formatBytes, trackArtistDisplay } from '../../src/types';
 
 export default function OfflineScreen() {
   const router = useRouter();
@@ -21,7 +21,20 @@ export default function OfflineScreen() {
     toggleLikeTrack,
   } = usePlayer();
 
-  const tracks = offlineEntries.map((e) => e.track);
+  const [filterQuery, setFilterQuery] = useState('');
+
+  const filteredEntries = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    if (!q) return offlineEntries;
+    return offlineEntries.filter(
+      (e) =>
+        e.track.title.toLowerCase().includes(q) ||
+        trackArtistDisplay(e.track).toLowerCase().includes(q) ||
+        (e.track.album ?? '').toLowerCase().includes(q)
+    );
+  }, [filterQuery, offlineEntries]);
+
+  const tracks = useMemo(() => filteredEntries.map((e) => e.track), [filteredEntries]);
 
   const playAllOffline = async (openDriving: boolean) => {
     if (tracks.length === 0) return;
@@ -78,24 +91,54 @@ export default function OfflineScreen() {
               </View>
             )}
           </View>
+
+          {offlineEntries.length > 3 && (
+            <View style={styles.filterBar}>
+              <Ionicons name="search" size={16} color={LumeTheme.textMuted} />
+              <TextInput
+                value={filterQuery}
+                onChangeText={setFilterQuery}
+                placeholder="Cari lagu offline..."
+                placeholderTextColor={LumeTheme.textMuted}
+                autoCorrect={false}
+                style={styles.filterInput}
+              />
+              {filterQuery.length > 0 && (
+                <Pressable onPress={() => setFilterQuery('')} hitSlop={8}>
+                  <Ionicons name="close-circle" size={16} color={LumeTheme.textMuted} />
+                </Pressable>
+              )}
+            </View>
+          )}
         </View>
 
         <BatchDownloadBanner />
 
         <FlatList
-          data={offlineEntries}
+          data={filteredEntries}
           keyExtractor={(item) => item.track.uid}
           contentContainerStyle={styles.listContent}
           showsVerticalScrollIndicator={false}
+          initialNumToRender={16}
+          maxToRenderPerBatch={14}
+          windowSize={7}
+          removeClippedSubviews
           ListEmptyComponent={
             <View style={styles.empty}>
               <View style={styles.emptyIconWrap}>
-                <Ionicons name="cloud-offline-outline" size={34} color="#FFFFFF" />
+                <Ionicons
+                  name={filterQuery.trim() ? 'search-outline' : 'cloud-offline-outline'}
+                  size={34}
+                  color="#FFFFFF"
+                />
               </View>
-              <Text style={styles.emptyTitle}>Belum Ada Lagu Offline</Text>
+              <Text style={styles.emptyTitle}>
+                {filterQuery.trim() ? 'Lagu Tidak Ditemukan' : 'Belum Ada Lagu Offline'}
+              </Text>
               <Text style={styles.emptyDesc}>
-                Ketuk ikon awan pada lagu atau playlist di tab Home, Explore, atau Library untuk
-                menyimpan audio M4A + lirik ke iPhone sebelum berkendara.
+                {filterQuery.trim()
+                  ? `Tidak ada lagu offline yang cocok dengan "${filterQuery}".`
+                  : 'Ketuk ikon awan pada lagu atau playlist di tab Home, Explore, atau Library untuk menyimpan audio M4A, cover album, dan lirik ke iPhone.'}
               </Text>
             </View>
           }
@@ -223,6 +266,22 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontWeight: '800',
     fontSize: 13.5,
+  },
+  filterBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    height: 40,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  filterInput: {
+    flex: 1,
+    color: '#FFFFFF',
+    fontSize: 14,
   },
   pressed: {
     opacity: 0.84,

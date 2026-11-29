@@ -14,17 +14,17 @@ import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
+import { BatchDownloadBanner } from '../../src/components/BatchDownloadBanner';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
 import { LumeTheme } from '../../src/theme';
 import type { RemotePlaylistDetail } from '../../src/types';
 
 export default function RemotePlaylistScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, source } = useLocalSearchParams<{ id: string; source?: string }>();
   const router = useRouter();
   const {
     currentTrack,
-    palette,
     offlineUids,
     downloadingUids,
     playTrack,
@@ -42,19 +42,49 @@ export default function RemotePlaylistScreen() {
   useEffect(() => {
     if (!id) return;
     setLoading(true);
-    LumeCore.getYtmPlaylistDetail(id)
-      .then(setDetail)
+    setError(null);
+    const fetcher =
+      source === 'Spotify'
+        ? LumeCore.getSpotifyRemotePlaylistDetail(id)
+        : LumeCore.getYtmPlaylistDetail(id);
+    fetcher
+      .then((loaded) => {
+        setDetail(loaded);
+        if (source === 'Spotify' && loaded.tracks.length > 0) {
+          LumeCore.enrichSpotifyArtwork(loaded.tracks, 24)
+            .then((map) => {
+              if (Object.keys(map).length === 0) return;
+              setDetail((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      tracks: prev.tracks.map((t) =>
+                        map[t.uid] ? { ...t, artwork_ref: map[t.uid] } : t
+                      ),
+                    }
+                  : prev
+              );
+            })
+            .catch(() => {});
+        }
+      })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
-  }, [id]);
+  }, [id, source]);
 
   const handleSaveToLibrary = async () => {
     if (!detail) return;
     setSaving(true);
     try {
-      const saved = await LumeCore.importYtmPlaylistUrl(detail.id);
+      const saved =
+        detail.source === 'Spotify'
+          ? await LumeCore.importSpotifyPlaylistUrl(detail.source_url)
+          : await LumeCore.importYtmPlaylistUrl(detail.id);
       await refreshLibraryState();
-      Alert.alert('Tersimpan', `Playlist "${saved.name}" (${saved.track_count} lagu) masuk ke Library.`);
+      Alert.alert(
+        'Tersimpan',
+        `Playlist "${saved.name}" (${saved.track_count} lagu) masuk ke Library.`
+      );
     } catch (e) {
       Alert.alert('Gagal', e instanceof Error ? e.message : String(e));
     } finally {
@@ -67,73 +97,79 @@ export default function RemotePlaylistScreen() {
       <SafeAreaView style={styles.root} edges={['top']}>
         <View style={styles.topBar}>
           <Pressable onPress={() => router.back()} style={styles.backBtn}>
-            <Ionicons name="chevron-back" size={24} color="#FFFFFF" />
+            <Ionicons name="chevron-back" size={22} color="#FFFFFF" />
             <Text style={styles.backText}>Kembali</Text>
           </Pressable>
         </View>
 
+        <BatchDownloadBanner />
+
         {loading ? (
-          <ActivityIndicator size="large" color={palette.accent} style={{ marginTop: 64 }} />
+          <ActivityIndicator size="large" color="#FFFFFF" style={{ marginTop: 64 }} />
         ) : error || !detail ? (
           <Text style={styles.error}>{error ?? 'Playlist tidak ditemukan.'}</Text>
         ) : (
-          <ScrollView contentContainerStyle={styles.content}>
+          <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
             <View style={styles.hero}>
               {detail.cover_url ? (
                 <Image source={{ uri: detail.cover_url }} style={styles.cover} />
               ) : (
                 <View style={[styles.cover, styles.fallback]}>
-                  <Ionicons name="musical-notes" size={56} color={palette.accent} />
+                  <Ionicons name="musical-notes" size={56} color="rgba(255,255,255,0.6)" />
                 </View>
               )}
               <Text style={styles.title}>{detail.name}</Text>
               <Text style={styles.sub}>
-                {detail.owner ?? 'YouTube Music'} • {detail.tracks.length} lagu
+                {detail.owner ?? (detail.source === 'Spotify' ? 'Spotify' : 'YouTube Music')} •{' '}
+                {detail.tracks.length} lagu
               </Text>
               <View style={styles.btnRow}>
                 {detail.tracks.length > 0 && (
                   <Pressable
-                    onPress={() => void playTrack(detail.tracks[0], detail.tracks)}
-                    style={[styles.playBtn, { backgroundColor: palette.accent }]}
+                    onPress={() => void playTrack(detail.tracks[0], detail.tracks, false, false)}
+                    style={styles.playBtn}
                   >
-                    <Ionicons name="play" size={18} color="#0A0C12" />
+                    <Ionicons name="play" size={16} color={LumeTheme.inkDark} />
                     <Text style={styles.playBtnText}>Putar</Text>
                   </Pressable>
                 )}
                 <Pressable
                   onPress={() => void handleSaveToLibrary()}
-                  style={styles.saveBtn}
+                  style={styles.glassBtn}
                   disabled={saving}
                 >
-                  <Ionicons name="bookmark-outline" size={17} color="#FFFFFF" />
-                  <Text style={styles.saveBtnText}>
+                  <Ionicons name="bookmark-outline" size={16} color="#FFFFFF" />
+                  <Text style={styles.glassBtnText}>
                     {saving ? 'Menyimpan...' : 'Simpan'}
                   </Text>
                 </Pressable>
                 {detail.tracks.length > 0 && (
                   <Pressable
                     onPress={() => void downloadPlaylistOffline(detail.name, detail.tracks)}
-                    style={styles.saveBtn}
+                    style={styles.glassBtn}
                   >
-                    <Ionicons name="cloud-download-outline" size={17} color="#FFFFFF" />
-                    <Text style={styles.saveBtnText}>Offline</Text>
+                    <Ionicons name="cloud-download-outline" size={16} color="#FFFFFF" />
+                    <Text style={styles.glassBtnText}>Offline</Text>
                   </Pressable>
                 )}
               </View>
             </View>
 
-            {detail.tracks.map((track) => (
-              <TrackRow
-                key={track.uid}
-                track={track}
-                isActive={currentTrack?.uid === track.uid}
-                isOffline={offlineUids.has(track.uid)}
-                isDownloading={downloadingUids.has(track.uid)}
-                onPress={() => void playTrack(track, detail.tracks)}
-                onDownloadPress={() => void downloadOffline(track)}
-                onLikePress={() => void toggleLikeTrack(track)}
-              />
-            ))}
+            <View style={styles.glassListBox}>
+              {detail.tracks.map((track, idx) => (
+                <TrackRow
+                  key={track.uid}
+                  track={track}
+                  rank={idx + 1}
+                  isActive={currentTrack?.uid === track.uid}
+                  isOffline={offlineUids.has(track.uid)}
+                  isDownloading={downloadingUids.has(track.uid)}
+                  onPress={() => void playTrack(track, detail.tracks)}
+                  onDownloadPress={() => void downloadOffline(track)}
+                  onLikePress={() => void toggleLikeTrack(track)}
+                />
+              ))}
+            </View>
           </ScrollView>
         )}
       </SafeAreaView>
@@ -146,31 +182,66 @@ const styles = StyleSheet.create({
   topBar: { paddingHorizontal: 14, paddingVertical: 8 },
   backBtn: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   backText: { color: '#FFFFFF', fontSize: 15, fontWeight: '600' },
-  error: { color: LumeTheme.rose, textAlign: 'center', marginTop: 40, paddingHorizontal: 24 },
-  content: { paddingHorizontal: 12, paddingBottom: 140 },
-  hero: { alignItems: 'center', paddingVertical: 14, gap: 8, marginBottom: 12 },
-  cover: { width: 190, height: 190, borderRadius: 20 },
-  fallback: { backgroundColor: LumeTheme.bgElevated, alignItems: 'center', justifyContent: 'center' },
-  title: { color: '#FFFFFF', fontSize: 22, fontWeight: '800', textAlign: 'center' },
+  error: { color: '#FECDD3', textAlign: 'center', marginTop: 40, paddingHorizontal: 24 },
+  content: { paddingBottom: 140 },
+  hero: { alignItems: 'center', paddingVertical: 14, paddingHorizontal: 20, gap: 8, marginBottom: 12 },
+  cover: {
+    width: 194,
+    height: 194,
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.20)',
+  },
+  fallback: {
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  title: {
+    color: '#FFFFFF',
+    fontSize: 23,
+    fontWeight: '800',
+    textAlign: 'center',
+    letterSpacing: -0.4,
+  },
   sub: { color: LumeTheme.textSecondary, fontSize: 13 },
-  btnRow: { flexDirection: 'row', gap: 10, marginTop: 6 },
+  btnRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 8,
+    width: '100%',
+  },
   playBtn: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 6,
-    paddingHorizontal: 20,
-    paddingVertical: 11,
+    height: 42,
     borderRadius: 999,
+    backgroundColor: '#FFFFFF',
   },
-  playBtnText: { color: '#0A0C12', fontWeight: '800', fontSize: 14 },
-  saveBtn: {
+  playBtnText: { color: LumeTheme.inkDark, fontWeight: '800', fontSize: 13.5 },
+  glassBtn: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 6,
-    backgroundColor: 'rgba(255,255,255,0.14)',
-    paddingHorizontal: 18,
-    paddingVertical: 11,
+    height: 42,
     borderRadius: 999,
+    backgroundColor: 'rgba(255, 255, 255, 0.11)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
   },
-  saveBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 14 },
+  glassBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
+  glassListBox: {
+    marginHorizontal: 14,
+    paddingVertical: 6,
+    paddingHorizontal: 4,
+    borderRadius: 20,
+    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.10)',
+  },
 });

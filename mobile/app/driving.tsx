@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import {
   ActivityIndicator,
   Image,
@@ -12,6 +12,8 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useRouter } from 'expo-router';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { LumeCore } from '../modules/lume-core';
+import { AmbientBackdrop } from '../src/components/AmbientBackdrop';
 import { usePlaybackProgress, usePlayer } from '../src/context/PlayerContext';
 import { LumeTheme } from '../src/theme';
 import { formatDurationMs, trackArtistDisplay } from '../src/types';
@@ -32,23 +34,44 @@ const DrivingProgressBar = React.memo(function DrivingProgressBar() {
 });
 
 /**
- * Driving-first screen: high contrast, giant touch targets, and full-screen swipe left/right
- * for next/previous tracks so the driver never has to aim at tiny buttons.
+ * Driving-first Liquid Glass screen: keeps the iPhone screen awake while open,
+ * provides giant high-contrast touch targets, full-screen swipe left/right,
+ * native Bluetooth/AirPlay output picker, and Next-Up preview.
  */
 export default function DrivingModeScreen() {
   const router = useRouter();
   const {
     currentTrack,
     currentStream,
+    queue,
+    queueIndex,
     likedUids,
     isPlaying,
     isBuffering,
+    shuffle,
+    repeat,
+    sleepTimerMode,
     togglePlayPause,
     nextTrack,
     previousTrack,
+    toggleShuffle,
+    cycleRepeat,
     toggleLikeCurrent,
   } = usePlayer();
+
+  // Keep iPhone screen awake while Driving Mode is open (auto-restores on exit).
+  useEffect(() => {
+    LumeCore.setKeepScreenAwake(true);
+    return () => {
+      LumeCore.setKeepScreenAwake(false);
+    };
+  }, []);
+
   const isLiked = currentTrack ? likedUids.has(currentTrack.uid) : false;
+  const nextUpTrack =
+    queue.length > 1
+      ? queue[queueIndex + 1] ?? (repeat === 'all' ? queue[0] : null)
+      : null;
 
   const swipeGesture = Gesture.Pan()
     .runOnJS(true)
@@ -64,112 +87,169 @@ export default function DrivingModeScreen() {
     });
 
   return (
-    <GestureDetector gesture={swipeGesture}>
-      <SafeAreaView style={styles.root}>
-        <View style={styles.header}>
-          <View style={styles.badge}>
-            <Ionicons name="car-sport" size={16} color={LumeTheme.emerald} />
-            <Text style={styles.badgeText}>
-              {currentStream?.is_offline ? 'DRIVING • OFFLINE' : 'DRIVING MODE'}
-            </Text>
+    <AmbientBackdrop>
+      <GestureDetector gesture={swipeGesture}>
+        <SafeAreaView style={styles.root}>
+          <View style={styles.header}>
+            <View style={styles.badge}>
+              <Ionicons name="car-sport" size={16} color={LumeTheme.emerald} />
+              <Text style={styles.badgeText}>
+                {currentStream?.is_offline ? 'DRIVE • OFFLINE' : 'DRIVE MODE'}
+              </Text>
+              {sleepTimerMode !== 'off' && (
+                <Ionicons name="moon" size={13} color="#FFFFFF" style={{ marginLeft: 2 }} />
+              )}
+            </View>
+
+            <View style={styles.headerRight}>
+              <Pressable
+                onPress={() => LumeCore.showAudioRoutePicker()}
+                style={styles.routeBtn}
+                hitSlop={10}
+                accessibilityLabel="Output Audio"
+              >
+                <Ionicons name="radio-outline" size={20} color="#FFFFFF" />
+              </Pressable>
+
+              <Pressable
+                onPress={() => router.back()}
+                style={styles.exitBtn}
+                hitSlop={12}
+              >
+                <Ionicons name="close" size={22} color="#FFFFFF" />
+                <Text style={styles.exitText}>Keluar</Text>
+              </Pressable>
+            </View>
           </View>
 
-          <Pressable
-            onPress={() => router.back()}
-            style={styles.exitBtn}
-            hitSlop={12}
-          >
-            <Ionicons name="close" size={24} color="#FFFFFF" />
-            <Text style={styles.exitText}>Keluar</Text>
-          </Pressable>
-        </View>
-
-        <View style={styles.center}>
-          {currentTrack?.artwork_ref ? (
-            <Image source={{ uri: currentTrack.artwork_ref }} style={styles.art} />
-          ) : (
-            <View style={[styles.art, styles.artFallback]}>
-              <Ionicons name="musical-notes" size={64} color={LumeTheme.accentBright} />
-            </View>
-          )}
-
-          <Text style={styles.title} numberOfLines={2}>
-            {currentTrack?.title ?? 'Pilih lagu untuk mulai berkendara'}
-          </Text>
-          <Text style={styles.artist} numberOfLines={1}>
-            {currentTrack ? trackArtistDisplay(currentTrack) : 'Swipe kiri/kanan untuk ganti lagu'}
-          </Text>
-
-          <DrivingProgressBar />
-        </View>
-
-        <View style={styles.controls}>
-          <Pressable
-            onPress={() => {
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-              void previousTrack();
-            }}
-            style={styles.sideBtn}
-            accessibilityLabel="Lagu Sebelumnya"
-          >
-            <Ionicons name="play-skip-back" size={44} color="#FFFFFF" />
-          </Pressable>
-
-          <Pressable
-            onPress={togglePlayPause}
-            style={styles.giantPlayBtn}
-            accessibilityLabel={isPlaying ? 'Pause' : 'Play'}
-          >
-            {isBuffering ? (
-              <ActivityIndicator size="large" color="#0A0C12" />
+          <View style={styles.center}>
+            {currentTrack?.artwork_ref ? (
+              <Image source={{ uri: currentTrack.artwork_ref }} style={styles.art} />
             ) : (
-              <Ionicons
-                name={isPlaying ? 'pause' : 'play'}
-                size={54}
-                color="#0A0C12"
-              />
+              <View style={[styles.art, styles.artFallback]}>
+                <Ionicons name="musical-notes" size={64} color="rgba(255,255,255,0.65)" />
+              </View>
             )}
-          </Pressable>
 
-          <Pressable
-            onPress={() => {
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-              void nextTrack();
-            }}
-            style={styles.sideBtn}
-            accessibilityLabel="Lagu Berikutnya"
-          >
-            <Ionicons name="play-skip-forward" size={44} color="#FFFFFF" />
-          </Pressable>
-        </View>
-
-        {currentTrack && (
-          <Pressable
-            onPress={() => void toggleLikeCurrent()}
-            style={styles.likeWideBtn}
-          >
-            <Ionicons
-              name={isLiked ? 'heart' : 'heart-outline'}
-              size={24}
-              color={isLiked ? LumeTheme.rose : '#FFFFFF'}
-            />
-            <Text style={styles.likeWideText}>
-              {isLiked ? 'Disukai' : 'Sukai Lagu Ini'}
+            <Text style={styles.title} numberOfLines={2}>
+              {currentTrack?.title ?? 'Pilih lagu untuk mulai berkendara'}
             </Text>
-          </Pressable>
-        )}
-      </SafeAreaView>
-    </GestureDetector>
+            <Text style={styles.artist} numberOfLines={1}>
+              {currentTrack
+                ? trackArtistDisplay(currentTrack)
+                : 'Swipe kiri/kanan untuk ganti lagu'}
+            </Text>
+
+            <DrivingProgressBar />
+          </View>
+
+          <View style={styles.bottomWrap}>
+            <View style={styles.controls}>
+              <Pressable
+                onPress={() => {
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+                  void previousTrack();
+                }}
+                style={({ pressed }) => [styles.sideBtn, pressed && styles.pressed]}
+                accessibilityLabel="Lagu Sebelumnya"
+              >
+                <Ionicons name="play-skip-back" size={42} color="#FFFFFF" />
+              </Pressable>
+
+              <Pressable
+                onPress={togglePlayPause}
+                style={({ pressed }) => [styles.giantPlayBtn, pressed && styles.pressed]}
+                accessibilityLabel={isPlaying ? 'Pause' : 'Play'}
+              >
+                {isBuffering ? (
+                  <ActivityIndicator size="large" color={LumeTheme.inkDark} />
+                ) : (
+                  <Ionicons
+                    name={isPlaying ? 'pause' : 'play'}
+                    size={52}
+                    color={LumeTheme.inkDark}
+                    style={!isPlaying ? { marginLeft: 4 } : undefined}
+                  />
+                )}
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+                  void nextTrack();
+                }}
+                style={({ pressed }) => [styles.sideBtn, pressed && styles.pressed]}
+                accessibilityLabel="Lagu Berikutnya"
+              >
+                <Ionicons name="play-skip-forward" size={42} color="#FFFFFF" />
+              </Pressable>
+            </View>
+
+            <View style={styles.quickActionsRow}>
+              <Pressable
+                onPress={toggleShuffle}
+                style={[styles.quickBtn, shuffle && styles.quickBtnActive]}
+              >
+                <Ionicons
+                  name="shuffle"
+                  size={20}
+                  color={shuffle ? LumeTheme.inkDark : '#FFFFFF'}
+                />
+                <Text style={[styles.quickBtnText, shuffle && styles.quickBtnTextActive]}>
+                  Acak
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={cycleRepeat}
+                style={[styles.quickBtn, repeat !== 'off' && styles.quickBtnActive]}
+              >
+                <Ionicons
+                  name="repeat"
+                  size={20}
+                  color={repeat !== 'off' ? LumeTheme.inkDark : '#FFFFFF'}
+                />
+                <Text style={[styles.quickBtnText, repeat !== 'off' && styles.quickBtnTextActive]}>
+                  {repeat === 'one' ? 'Ulang 1' : repeat === 'all' ? 'Ulang' : 'Mati'}
+                </Text>
+              </Pressable>
+
+              {currentTrack && (
+                <Pressable
+                  onPress={() => void toggleLikeCurrent()}
+                  style={[styles.quickBtn, isLiked && styles.likeActiveBtn]}
+                >
+                  <Ionicons
+                    name={isLiked ? 'heart' : 'heart-outline'}
+                    size={20}
+                    color={isLiked ? LumeTheme.rose : '#FFFFFF'}
+                  />
+                  <Text style={styles.quickBtnText}>{isLiked ? 'Disukai' : 'Suka'}</Text>
+                </Pressable>
+              )}
+            </View>
+
+            {nextUpTrack && (
+              <View style={styles.nextUpCard}>
+                <Text style={styles.nextUpLabel}>BERIKUTNYA</Text>
+                <Text style={styles.nextUpTitle} numberOfLines={1}>
+                  {nextUpTrack.title} • {trackArtistDisplay(nextUpTrack)}
+                </Text>
+              </View>
+            )}
+          </View>
+        </SafeAreaView>
+      </GestureDetector>
+    </AmbientBackdrop>
   );
 }
 
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: '#05070B',
     paddingHorizontal: 20,
     justifyContent: 'space-between',
-    paddingBottom: 24,
+    paddingBottom: 16,
   },
   header: {
     flexDirection: 'row',
@@ -177,30 +257,47 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingTop: 8,
   },
-  badge: {
+  headerRight: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+  },
+  badge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
     backgroundColor: 'rgba(16, 185, 129, 0.16)',
     borderWidth: 1,
-    borderColor: 'rgba(16, 185, 129, 0.45)',
-    paddingHorizontal: 14,
+    borderColor: 'rgba(16, 185, 129, 0.42)',
+    paddingHorizontal: 13,
     paddingVertical: 8,
     borderRadius: 999,
   },
   badgeText: {
-    color: LumeTheme.emerald,
+    color: '#6EE7B7',
     fontWeight: '800',
-    fontSize: 12.5,
-    letterSpacing: 0.8,
+    fontSize: 12,
+    letterSpacing: 0.7,
+  },
+  routeBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   exitBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    backgroundColor: 'rgba(255,255,255,0.12)',
-    paddingHorizontal: 14,
-    paddingVertical: 8,
+    gap: 5,
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    paddingHorizontal: 13,
+    height: 40,
     borderRadius: 999,
   },
   exitText: {
@@ -210,47 +307,54 @@ const styles = StyleSheet.create({
   },
   center: {
     alignItems: 'center',
-    gap: 12,
+    gap: 10,
   },
   art: {
-    width: 170,
-    height: 170,
+    width: 164,
+    height: 164,
     borderRadius: 24,
-    marginBottom: 6,
+    marginBottom: 4,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.20)',
   },
   artFallback: {
-    backgroundColor: '#121622',
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   title: {
     color: '#FFFFFF',
-    fontSize: 28,
+    fontSize: 26,
     fontWeight: '900',
     textAlign: 'center',
+    letterSpacing: -0.4,
   },
   artist: {
     color: LumeTheme.textSecondary,
-    fontSize: 19,
+    fontSize: 18,
     fontWeight: '600',
     textAlign: 'center',
   },
   progressTrack: {
     width: '100%',
-    height: 8,
+    height: 7,
     borderRadius: 4,
-    backgroundColor: 'rgba(255,255,255,0.16)',
+    backgroundColor: 'rgba(255, 255, 255, 0.18)',
     overflow: 'hidden',
-    marginTop: 10,
+    marginTop: 8,
   },
   progressFill: {
-    height: 8,
-    backgroundColor: LumeTheme.accentBright,
+    height: 7,
+    backgroundColor: '#FFFFFF',
   },
   timeText: {
     color: LumeTheme.textSecondary,
-    fontSize: 14,
+    fontSize: 13.5,
     fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  bottomWrap: {
+    gap: 14,
   },
   controls: {
     flexDirection: 'row',
@@ -260,32 +364,81 @@ const styles = StyleSheet.create({
   },
   sideBtn: {
     flex: 1,
-    height: 108,
-    borderRadius: 28,
-    backgroundColor: 'rgba(255,255,255,0.10)',
+    height: 98,
+    borderRadius: 26,
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   giantPlayBtn: {
-    width: 124,
-    height: 124,
-    borderRadius: 62,
+    width: 114,
+    height: 114,
+    borderRadius: 57,
     backgroundColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
+    shadowColor: '#000000',
+    shadowOpacity: 0.4,
+    shadowRadius: 16,
+    shadowOffset: { width: 0, height: 6 },
   },
-  likeWideBtn: {
+  pressed: {
+    opacity: 0.84,
+    transform: [{ scale: 0.96 }],
+  },
+  quickActionsRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  quickBtn: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 10,
-    height: 58,
-    borderRadius: 18,
-    backgroundColor: 'rgba(255,255,255,0.08)',
+    gap: 6,
+    height: 48,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255, 255, 255, 0.09)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.15)',
   },
-  likeWideText: {
+  quickBtnActive: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#FFFFFF',
+  },
+  likeActiveBtn: {
+    backgroundColor: 'rgba(244, 63, 94, 0.18)',
+    borderColor: 'rgba(244, 63, 94, 0.36)',
+  },
+  quickBtnText: {
     color: '#FFFFFF',
-    fontSize: 16,
+    fontSize: 13.5,
     fontWeight: '700',
+  },
+  quickBtnTextActive: {
+    color: LumeTheme.inkDark,
+    fontWeight: '800',
+  },
+  nextUpCard: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+    gap: 2,
+  },
+  nextUpLabel: {
+    color: LumeTheme.textMuted,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1,
+  },
+  nextUpTitle: {
+    color: '#FFFFFF',
+    fontSize: 13.5,
+    fontWeight: '600',
   },
 });

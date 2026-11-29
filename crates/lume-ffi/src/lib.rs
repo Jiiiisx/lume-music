@@ -4,13 +4,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lume_core::{PlaybackSourceUsed, ResolvedStream, Track, TrackSource};
+use lume_core::{
+    ArtistProfile, CatalogSource, PlaybackSourceUsed, RemotePlaylistDetail, ResolvedStream, Track,
+    TrackSource,
+};
 use lume_providers::{
-    build_authorize_url, canonical_ytm_playlist_url, exchange_authorization_code,
-    fetch_spotify_track_oembed_cover, import_spotify_playlist_url, needs_spotify_album_artwork,
-    parse_exportify_csv, refresh_spotify_token, resolve_spotify_to_ytm_video_id,
-    ChainedLyricsProvider, LocalProvider, PkceChallenge, SpotifyWebClient, YouTubeMusicProvider,
-    SPOTIFY_ACCOUNTS_TOKEN_URL, SPOTIFY_MOBILE_REDIRECT_URI, SPOTIFY_WEB_API_SCOPES,
+    build_authorize_url, canonical_playlist_url, canonical_ytm_playlist_url,
+    exchange_authorization_code, fetch_spotify_album_embed, fetch_spotify_artist_embed,
+    fetch_spotify_chart_tracks, fetch_spotify_track_oembed_cover, import_spotify_playlist_url,
+    needs_spotify_album_artwork, parse_exportify_csv, refresh_spotify_token,
+    resolve_spotify_to_ytm_video_id, ChainedLyricsProvider, LocalProvider, PkceChallenge,
+    SpotifyWebClient, YouTubeMusicProvider, SPOTIFY_ACCOUNTS_TOKEN_URL,
+    SPOTIFY_MOBILE_REDIRECT_URI, SPOTIFY_WEB_API_SCOPES,
 };
 use lume_storage::{ArtCache, Database, OfflineTrackRecord, SpotifyTokenSet, WEEKLY_CHARTS_TTL_S};
 use serde::{Deserialize, Serialize};
@@ -520,6 +525,54 @@ impl LumeMobileCore {
             )),
         }
     }
+
+    fn offline_cover_path(&self, track_uid: &str) -> PathBuf {
+        self.offline_dir
+            .join("covers")
+            .join(format!("{}.jpg", sanitize_filename(track_uid)))
+    }
+
+    fn resolve_track_local_art(&self, track: &mut Track) {
+        // 1. Offline tracks carry an on-disk cover copy so Airplane Mode always shows artwork.
+        let offline_cover = self.offline_cover_path(&track.uid);
+        if offline_cover.is_file() {
+            track.artwork_ref = Some(to_file_uri(&offline_cover));
+            return;
+        }
+
+        // 2. LocalProvider stores embedded ID3/MP4 cover bytes in ArtCache keyed by `uid`.
+        // Convert non-URI ArtCache keys into a real `file://...jpg` URI for React Native `<Image>`.
+        let Some(ref art_ref) = track.artwork_ref else {
+            return;
+        };
+        let trimmed = art_ref.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("file://")
+        {
+            return;
+        }
+        let local_jpg = self
+            .art_cache_dir
+            .join(format!("local_{}.jpg", sanitize_filename(trimmed)));
+        if local_jpg.is_file() {
+            track.artwork_ref = Some(to_file_uri(&local_jpg));
+            return;
+        }
+        let art_cache = ArtCache::new(self.art_cache_dir.clone(), 64 * 1024 * 1024, 32);
+        if let Some(src_art) = art_cache.art_path(trimmed) {
+            if std::fs::copy(&src_art, &local_jpg).is_ok() {
+                track.artwork_ref = Some(to_file_uri(&local_jpg));
+            }
+        }
+    }
+
+    fn resolve_tracks_local_art(&self, tracks: &mut [Track]) {
+        for t in tracks.iter_mut() {
+            self.resolve_track_local_art(t);
+        }
+    }
 }
 
 #[uniffi::export]
@@ -659,7 +712,8 @@ impl LumeMobileCore {
         })
     }
 
-    /// Downloads a track's M4A/audio stream to local offline storage and caches lyrics for driving mode.
+    /// Downloads a track's M4A/audio stream to local offline storage, caches its album artwork
+    /// on disk (so Airplane Mode still displays cover art), and caches lyrics for driving mode.
     pub fn download_track_offline_json(&self, track_json: String) -> Result<String, LumeFfiError> {
         let mut track = parse_track_json(&track_json)?;
         if needs_spotify_album_artwork(&track) {
@@ -672,6 +726,30 @@ impl LumeMobileCore {
                     if let Ok(db) = self.db.lock() {
                         let _ = db.update_track_artwork(&track.uid, &cover);
                     }
+                }
+            }
+        }
+
+        // Best-effort cover art download to disk for 100% Airplane-Mode offline rendering.
+        if let Some(art_url) = track.artwork_ref.clone() {
+            if art_url.starts_with("http://") || art_url.starts_with("https://") {
+                let cover_path = self.offline_cover_path(&track.uid);
+                if !cover_path.is_file() {
+                    if let Some(parent) = cover_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let http = self.http.clone();
+                    self.runtime.block_on(async move {
+                        if let Ok(resp) = http.get(&art_url).send().await {
+                            if resp.status().is_success() {
+                                if let Ok(bytes) = resp.bytes().await {
+                                    if !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024 {
+                                        let _ = std::fs::write(&cover_path, &bytes);
+                                    }
+                                }
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -723,11 +801,12 @@ impl LumeMobileCore {
         // Best-effort lyrics pre-cache so synced lyrics also work completely offline.
         let _ = self.fetch_lyrics_json(track_json, false);
 
+        self.resolve_track_local_art(&mut track);
         to_json(&OfflineEntryDto { track, record })
     }
 
     pub fn list_offline_tracks_json(&self) -> Result<String, LumeFfiError> {
-        let items: Vec<OfflineEntryDto> = {
+        let mut items: Vec<OfflineEntryDto> = {
             let db = self
                 .db
                 .lock()
@@ -738,16 +817,20 @@ impl LumeMobileCore {
                 .map(|(track, record)| OfflineEntryDto { track, record })
                 .collect()
         };
+        for item in &mut items {
+            self.resolve_track_local_art(&mut item.track);
+        }
         to_json(&items)
     }
 
     pub fn delete_offline_track(&self, track_uid: String) -> Result<(), LumeFfiError> {
+        let uid = track_uid.trim();
         let removed_path = {
             let db = self
                 .db
                 .lock()
                 .map_err(|_| LumeFfiError::internal("database mutex poisoned"))?;
-            db.delete_offline_track(track_uid.trim())
+            db.delete_offline_track(uid)
                 .map_err(|e| LumeFfiError::storage(e.to_string()))?
         };
         if let Some(path) = removed_path {
@@ -755,6 +838,10 @@ impl LumeMobileCore {
             if p.exists() {
                 let _ = std::fs::remove_file(p);
             }
+        }
+        let cover = self.offline_cover_path(uid);
+        if cover.exists() {
+            let _ = std::fs::remove_file(cover);
         }
         Ok(())
     }
@@ -766,6 +853,18 @@ impl LumeMobileCore {
             .map_err(|_| LumeFfiError::internal("database mutex poisoned"))?;
         db.offline_storage_total_bytes()
             .map_err(|e| LumeFfiError::storage(e.to_string()))
+    }
+
+    pub fn list_playlist_offline_counts_json(&self) -> Result<String, LumeFfiError> {
+        let counts = {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| LumeFfiError::internal("database mutex poisoned"))?;
+            db.list_playlist_offline_counts()
+                .map_err(|e| LumeFfiError::storage(e.to_string()))?
+        };
+        to_json(&counts)
     }
 
     pub fn search_ytm_json(&self, query: String, limit: u32) -> Result<String, LumeFfiError> {
@@ -898,7 +997,7 @@ impl LumeMobileCore {
     }
 
     pub fn get_playlist_tracks_json(&self, playlist_id: String) -> Result<String, LumeFfiError> {
-        let tracks = {
+        let mut tracks = {
             let db = self
                 .db
                 .lock()
@@ -906,6 +1005,7 @@ impl LumeMobileCore {
             db.get_playlist_tracks(&playlist_id)
                 .map_err(|e| LumeFfiError::storage(e.to_string()))?
         };
+        self.resolve_tracks_local_art(&mut tracks);
         to_json(&tracks)
     }
 
@@ -965,7 +1065,7 @@ impl LumeMobileCore {
     }
 
     pub fn list_liked_tracks_json(&self) -> Result<String, LumeFfiError> {
-        let tracks = {
+        let mut tracks = {
             let db = self
                 .db
                 .lock()
@@ -973,6 +1073,7 @@ impl LumeMobileCore {
             db.list_unified_liked_tracks()
                 .map_err(|e| LumeFfiError::storage(e.to_string()))?
         };
+        self.resolve_tracks_local_art(&mut tracks);
         to_json(&tracks)
     }
 
@@ -988,7 +1089,7 @@ impl LumeMobileCore {
 
     pub fn list_recent_tracks_json(&self, limit: u32) -> Result<String, LumeFfiError> {
         let cap = (limit as usize).clamp(1, 100);
-        let tracks = {
+        let mut tracks = {
             let db = self
                 .db
                 .lock()
@@ -996,6 +1097,7 @@ impl LumeMobileCore {
             db.list_recent_tracks(cap)
                 .map_err(|e| LumeFfiError::storage(e.to_string()))?
         };
+        self.resolve_tracks_local_art(&mut tracks);
         to_json(&tracks)
     }
 
@@ -1248,7 +1350,7 @@ impl LumeMobileCore {
                 .map_err(|e| LumeFfiError::storage(format!("failed to copy audio file: {e}")))?;
         }
 
-        let tracks = {
+        let mut tracks = {
             let db = self
                 .db
                 .lock()
@@ -1261,11 +1363,12 @@ impl LumeMobileCore {
             db.list_local_tracks()
                 .map_err(|e| LumeFfiError::storage(e.to_string()))?
         };
+        self.resolve_tracks_local_art(&mut tracks);
         to_json(&tracks)
     }
 
     pub fn list_local_tracks_json(&self) -> Result<String, LumeFfiError> {
-        let tracks = {
+        let mut tracks = {
             let db = self
                 .db
                 .lock()
@@ -1273,11 +1376,12 @@ impl LumeMobileCore {
             db.list_local_tracks()
                 .map_err(|e| LumeFfiError::storage(e.to_string()))?
         };
+        self.resolve_tracks_local_art(&mut tracks);
         to_json(&tracks)
     }
 
     pub fn search_local_tracks_json(&self, query: String) -> Result<String, LumeFfiError> {
-        let tracks = {
+        let mut tracks = {
             let db = self
                 .db
                 .lock()
@@ -1285,6 +1389,7 @@ impl LumeMobileCore {
             db.search_local_tracks(&query, 50)
                 .map_err(|e| LumeFfiError::storage(e.to_string()))?
         };
+        self.resolve_tracks_local_art(&mut tracks);
         to_json(&tracks)
     }
 
@@ -1302,10 +1407,14 @@ impl LumeMobileCore {
             }
             list
         };
-        for (_, rec) in entries {
+        for (track, rec) in entries {
             let p = PathBuf::from(rec.file_path);
             if p.exists() {
                 let _ = std::fs::remove_file(p);
+            }
+            let cover = self.offline_cover_path(&track.uid);
+            if cover.exists() {
+                let _ = std::fs::remove_file(cover);
             }
         }
         Ok(())
@@ -1423,6 +1532,149 @@ impl LumeMobileCore {
 
         let map: HashMap<String, String> = resolved.into_iter().collect();
         to_json(&map)
+    }
+
+    /// Fetches Spotify Top 50 Indonesia or Global chart tracks (public embed, no login needed)
+    /// with weekly SQLite caching + offline fallback (matching Lume Desktop).
+    pub fn get_spotify_charts_json(
+        &self,
+        indonesia: bool,
+        limit: u32,
+        force_refresh: bool,
+    ) -> Result<String, LumeFfiError> {
+        let chart_key = if indonesia {
+            "sp:mobile:id"
+        } else {
+            "sp:mobile:global"
+        };
+
+        if !force_refresh {
+            let cached = {
+                let db = self
+                    .db
+                    .lock()
+                    .map_err(|_| LumeFfiError::internal("database mutex poisoned"))?;
+                db.get_cached_chart(chart_key, WEEKLY_CHARTS_TTL_S)
+                    .map_err(|e| LumeFfiError::storage(e.to_string()))?
+            };
+            if let Some(mut c) = cached {
+                if c.is_fresh && !c.tracks.is_empty() {
+                    self.resolve_tracks_local_art(&mut c.tracks);
+                    return to_json(&c.tracks);
+                }
+            }
+        }
+
+        let cap = (limit as usize).clamp(1, 50);
+        match self.runtime.block_on(fetch_spotify_chart_tracks(indonesia, cap)) {
+            Ok(mut tracks) => {
+                if !tracks.is_empty() {
+                    let db = self
+                        .db
+                        .lock()
+                        .map_err(|_| LumeFfiError::internal("database mutex poisoned"))?;
+                    let _ = db.put_cached_chart(chart_key, &tracks);
+                }
+                self.resolve_tracks_local_art(&mut tracks);
+                to_json(&tracks)
+            }
+            Err(err) => {
+                let stale = {
+                    let db = self
+                        .db
+                        .lock()
+                        .map_err(|_| LumeFfiError::internal("database mutex poisoned"))?;
+                    db.get_cached_chart(chart_key, WEEKLY_CHARTS_TTL_S)
+                        .map_err(|e| LumeFfiError::storage(e.to_string()))?
+                };
+                if let Some(mut c) = stale {
+                    if !c.tracks.is_empty() {
+                        self.resolve_tracks_local_art(&mut c.tracks);
+                        return to_json(&c.tracks);
+                    }
+                }
+                Err(LumeFfiError::network(err.to_string()))
+            }
+        }
+    }
+
+    pub fn get_spotify_artist_profile_json(&self, artist_id: String) -> Result<String, LumeFfiError> {
+        let embed = self
+            .runtime
+            .block_on(fetch_spotify_artist_embed(&artist_id))
+            .map_err(|e| LumeFfiError::network(e.to_string()))?;
+        let profile = ArtistProfile {
+            id: embed.artist_id,
+            source: CatalogSource::Spotify,
+            name: embed.name,
+            avatar_url: embed.avatar_url,
+            description: None,
+            subscriber_label: Some("Spotify Artist".to_string()),
+            top_tracks: embed.top_tracks,
+            albums: Vec::new(),
+            singles: Vec::new(),
+            playlists: Vec::new(),
+        };
+        to_json(&profile)
+    }
+
+    pub fn get_spotify_album_detail_json(&self, album_id: String) -> Result<String, LumeFfiError> {
+        let album = self
+            .runtime
+            .block_on(fetch_spotify_album_embed(&album_id))
+            .map_err(|e| LumeFfiError::network(e.to_string()))?;
+        to_json(&album)
+    }
+
+    pub fn get_spotify_remote_playlist_detail_json(
+        &self,
+        playlist_id_or_url: String,
+    ) -> Result<String, LumeFfiError> {
+        let trimmed = playlist_id_or_url.trim();
+        let url = if trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("spotify:")
+        {
+            trimmed.to_string()
+        } else {
+            canonical_playlist_url(trimmed)
+        };
+        let imported = self
+            .runtime
+            .block_on(import_spotify_playlist_url(&url))
+            .map_err(|e| LumeFfiError::network(e.to_string()))?;
+        let is_truncated = imported.tracks.len() >= 100;
+        let detail = RemotePlaylistDetail {
+            id: imported.spotify_id,
+            source: CatalogSource::Spotify,
+            name: imported.name,
+            owner: Some("Spotify".to_string()),
+            cover_url: imported.cover_url,
+            source_url: imported.source_url,
+            tracks: imported.tracks,
+            is_truncated_embed: is_truncated,
+        };
+        to_json(&detail)
+    }
+
+    /// Resolves an artist name (e.g. from any Track row or Player) to a browsable YTM `ArtistSummary`.
+    pub fn resolve_artist_by_name_json(&self, artist_name: String) -> Result<String, LumeFfiError> {
+        let trimmed = artist_name.trim();
+        if trimmed.is_empty() {
+            return Ok("null".to_string());
+        }
+        let catalog = self
+            .runtime
+            .block_on(self.ytm.search_catalog_full(trimmed, 1, 6, 1, 1))
+            .map_err(|e| LumeFfiError::network(e.to_string()))?;
+        let needle = trimmed.to_ascii_lowercase();
+        let best = catalog
+            .artists
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase() == needle)
+            .or_else(|| catalog.artists.first())
+            .cloned();
+        to_json(&best)
     }
 }
 
@@ -1649,6 +1901,30 @@ mod tests {
             serde_json::from_str(&core.get_playlist_tracks_json(pl.id.clone()).unwrap()).unwrap();
         assert_eq!(ordered[0].uid, t2.uid);
         assert_eq!(ordered[1].uid, t1.uid);
+
+        // Verify playlist offline counts & on-disk offline cover URI resolution.
+        {
+            let db = core.db.lock().unwrap();
+            let fake_audio = dir.path().join("t2.m4a");
+            std::fs::write(&fake_audio, b"m4a-data").unwrap();
+            db.upsert_offline_track(&t2, &fake_audio.to_string_lossy(), 8, "audio/mp4")
+                .unwrap();
+        }
+        let cover_path = core.offline_cover_path(&t2.uid);
+        std::fs::create_dir_all(cover_path.parent().unwrap()).unwrap();
+        std::fs::write(&cover_path, b"jpg-bytes").unwrap();
+
+        let counts: HashMap<String, usize> =
+            serde_json::from_str(&core.list_playlist_offline_counts_json().unwrap()).unwrap();
+        assert_eq!(counts.get(&pl.id).copied(), Some(1));
+
+        let with_art: Vec<Track> =
+            serde_json::from_str(&core.get_playlist_tracks_json(pl.id.clone()).unwrap()).unwrap();
+        assert!(with_art[0]
+            .artwork_ref
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("file://"));
     }
 
     #[test]

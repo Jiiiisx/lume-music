@@ -70,6 +70,7 @@ export default function LibraryScreen() {
     currentTrack,
     likedTracks,
     playlists,
+    playlistOfflineCounts,
     offlineUids,
     downloadingUids,
     playTrack,
@@ -77,6 +78,7 @@ export default function LibraryScreen() {
     downloadPlaylistOffline,
     toggleLikeTrack,
     refreshLibraryState,
+    openTrackMenu,
   } = usePlayer();
 
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
@@ -85,6 +87,7 @@ export default function LibraryScreen() {
   const [activeView, setActiveView] = useState<'main' | 'liked' | 'local' | 'playlist'>('main');
   const [sortPref, setSortPref] = useState<PlaylistSortPref>(DEFAULT_SORT);
   const [savedSorts, setSavedSorts] = useState<Record<string, PlaylistSortPref>>({});
+  const [detailFilter, setDetailFilter] = useState('');
   const [reorderingTracks, setReorderingTracks] = useState(false);
   const [reorderingPlaylists, setReorderingPlaylists] = useState(false);
   const [playlistOrder, setPlaylistOrder] = useState<string[]>([]);
@@ -186,6 +189,7 @@ export default function LibraryScreen() {
     setRenameText(pl.name);
     setRenaming(false);
     setReorderingTracks(false);
+    setDetailFilter('');
     setSortPref(savedSorts[pl.id] ?? DEFAULT_SORT);
     setActiveView('playlist');
   };
@@ -441,7 +445,17 @@ export default function LibraryScreen() {
         : selectedTracks;
 
   const sortedDetailTracks = useMemo(() => {
-    const indexed = rawDetailTracks.map((track, idx) => ({ track, idx }));
+    const q = detailFilter.trim().toLowerCase();
+    const indexed = rawDetailTracks
+      .map((track, origPos) => ({ track, origPos }))
+      .filter(({ track }) => {
+        if (!q) return true;
+        return (
+          track.title.toLowerCase().includes(q) ||
+          trackArtistDisplay(track).toLowerCase().includes(q) ||
+          (track.album ?? '').toLowerCase().includes(q)
+        );
+      });
     const desc = sortPref.direction === 'desc';
 
     if (sortPref.field === 'custom' || sortPref.field === 'recently_added') {
@@ -453,7 +467,7 @@ export default function LibraryScreen() {
           trackArtistDisplay(a.track).localeCompare(trackArtistDisplay(b.track), undefined, {
             sensitivity: 'base',
           }) ||
-          a.idx - b.idx;
+          a.origPos - b.origPos;
         return desc ? -ord : ord;
       });
     } else if (sortPref.field === 'artist') {
@@ -463,7 +477,7 @@ export default function LibraryScreen() {
             sensitivity: 'base',
           }) ||
           a.track.title.localeCompare(b.track.title, undefined, { sensitivity: 'base' }) ||
-          a.idx - b.idx;
+          a.origPos - b.origPos;
         return desc ? -ord : ord;
       });
     } else if (sortPref.field === 'album') {
@@ -475,18 +489,23 @@ export default function LibraryScreen() {
         const ord =
           albA.localeCompare(albB, undefined, { sensitivity: 'base' }) ||
           a.track.title.localeCompare(b.track.title, undefined, { sensitivity: 'base' }) ||
-          a.idx - b.idx;
+          a.origPos - b.origPos;
         return desc ? -ord : ord;
       });
     } else if (sortPref.field === 'duration') {
       indexed.sort((a, b) => {
-        const ord = a.track.duration_ms - b.track.duration_ms || a.idx - b.idx;
+        const ord = a.track.duration_ms - b.track.duration_ms || a.origPos - b.origPos;
         return desc ? -ord : ord;
       });
     }
 
-    return indexed.map((entry) => entry.track);
-  }, [rawDetailTracks, sortPref]);
+    return indexed;
+  }, [detailFilter, rawDetailTracks, sortPref]);
+
+  const flatDetailTracks = useMemo(
+    () => sortedDetailTracks.map((entry) => entry.track),
+    [sortedDetailTracks]
+  );
 
   const orderedPlaylists = useMemo(() => {
     if (playlistOrder.length === 0) return playlists;
@@ -563,11 +582,11 @@ export default function LibraryScreen() {
   };
 
   const playDetailAll = async (shuffled: boolean) => {
-    if (sortedDetailTracks.length === 0) return;
+    if (flatDetailTracks.length === 0) return;
     const startTrack = shuffled
-      ? sortedDetailTracks[Math.floor(Math.random() * sortedDetailTracks.length)]
-      : sortedDetailTracks[0];
-    await playTrack(startTrack, sortedDetailTracks, false, shuffled);
+      ? flatDetailTracks[Math.floor(Math.random() * flatDetailTracks.length)]
+      : flatDetailTracks[0];
+    await playTrack(startTrack, flatDetailTracks, false, shuffled);
   };
 
   if (activeView !== 'main') {
@@ -648,8 +667,12 @@ export default function LibraryScreen() {
           </View>
 
           <FlatList
-            data={reorderingTracks && canEdit ? selectedTracks : sortedDetailTracks}
-            keyExtractor={(item, idx) => `${item.uid}-${idx}`}
+            data={
+              reorderingTracks && canEdit
+                ? selectedTracks.map((track, origPos) => ({ track, origPos }))
+                : sortedDetailTracks
+            }
+            keyExtractor={(item, idx) => `${item.track.uid}-${item.origPos}-${idx}`}
             contentContainerStyle={styles.detailScroll}
             showsVerticalScrollIndicator={false}
             initialNumToRender={14}
@@ -680,15 +703,22 @@ export default function LibraryScreen() {
                     <>
                       <Text style={styles.detailTitle}>{activeTitle}</Text>
                       <Text style={styles.detailSub}>
-                        {sortedDetailTracks.length} lagu
+                        {detailFilter.trim()
+                          ? `${flatDetailTracks.length} dari ${rawDetailTracks.length} lagu`
+                          : `${rawDetailTracks.length} lagu`}
                         {activeView === 'playlist' && selectedPlaylist
                           ? ` • ${playlistOriginBadge(selectedPlaylist.origin)}`
+                          : ''}
+                        {activeView === 'playlist' &&
+                        selectedPlaylist &&
+                        (playlistOfflineCounts[selectedPlaylist.id] ?? 0) > 0
+                          ? ` • ${playlistOfflineCounts[selectedPlaylist.id]} offline`
                           : ''}
                       </Text>
                     </>
                   )}
 
-                  {sortedDetailTracks.length > 0 && (
+                  {rawDetailTracks.length > 0 && (
                     <View style={styles.heroBtnRow}>
                       <Pressable
                         onPress={() => void playDetailAll(false)}
@@ -706,11 +736,30 @@ export default function LibraryScreen() {
                       </Pressable>
                       {activeView !== 'local' && (
                         <Pressable
-                          onPress={() => handleDownloadPlaylist(activeTitle, sortedDetailTracks)}
+                          onPress={() => handleDownloadPlaylist(activeTitle, flatDetailTracks)}
                           style={styles.heroGlassBtn}
                         >
                           <Ionicons name="cloud-download-outline" size={16} color="#FFFFFF" />
                           <Text style={styles.heroGlassText}>Offline</Text>
+                        </Pressable>
+                      )}
+                    </View>
+                  )}
+
+                  {!reorderingTracks && rawDetailTracks.length > 4 && (
+                    <View style={styles.detailSearchBar}>
+                      <Ionicons name="search" size={16} color={LumeTheme.textMuted} />
+                      <TextInput
+                        value={detailFilter}
+                        onChangeText={setDetailFilter}
+                        placeholder="Cari judul, artis, atau album di daftar ini..."
+                        placeholderTextColor={LumeTheme.textMuted}
+                        autoCorrect={false}
+                        style={styles.detailSearchInput}
+                      />
+                      {detailFilter.length > 0 && (
+                        <Pressable onPress={() => setDetailFilter('')} hitSlop={8}>
+                          <Ionicons name="close-circle" size={16} color={LumeTheme.textMuted} />
                         </Pressable>
                       )}
                     </View>
@@ -788,12 +837,21 @@ export default function LibraryScreen() {
             }
             ListEmptyComponent={
               <View style={[styles.emptyBox, { marginHorizontal: 16 }]}>
-                <Ionicons name="musical-notes-outline" size={32} color={LumeTheme.textMuted} />
-                <Text style={styles.emptyDetail}>Belum ada lagu di sini.</Text>
+                <Ionicons
+                  name={detailFilter.trim() ? 'search-outline' : 'musical-notes-outline'}
+                  size={32}
+                  color={LumeTheme.textMuted}
+                />
+                <Text style={styles.emptyDetail}>
+                  {detailFilter.trim()
+                    ? `Tidak ada lagu cocok dengan "${detailFilter}".`
+                    : 'Belum ada lagu di sini.'}
+                </Text>
               </View>
             }
-            renderItem={({ item: track, index: idx }) =>
-              reorderingTracks && canEdit ? (
+            renderItem={({ item: entry, index: idx }) => {
+              const { track, origPos } = entry;
+              return reorderingTracks && canEdit ? (
                 <View style={styles.detailRowPad}>
                   <View style={styles.reorderRow}>
                     <Text style={styles.reorderRank}>{String(idx + 1).padStart(2, '0')}</Text>
@@ -850,15 +908,30 @@ export default function LibraryScreen() {
                     isActive={currentTrack?.uid === track.uid}
                     isOffline={offlineUids.has(track.uid)}
                     isDownloading={downloadingUids.has(track.uid)}
-                    onPress={() => void playTrack(track, sortedDetailTracks)}
+                    onPress={() => void playTrack(track, flatDetailTracks)}
                     onDownloadPress={
                       activeView === 'local' ? undefined : () => void downloadOffline(track)
                     }
                     onLikePress={() => void toggleLikeTrack(track)}
+                    onMorePress={
+                      canEdit && selectedPlaylist
+                        ? () =>
+                            openTrackMenu(track, {
+                              playlistId: selectedPlaylist.id,
+                              position: origPos,
+                              playlistName: selectedPlaylist.name,
+                              onRemoved: () => {
+                                void LumeCore.getPlaylistTracks(selectedPlaylist.id).then(
+                                  setSelectedTracks
+                                );
+                              },
+                            })
+                        : undefined
+                    }
                   />
                 </View>
-              )
-            }
+              );
+            }}
           />
           </Animated.View>
         </SafeAreaView>
@@ -918,6 +991,7 @@ export default function LibraryScreen() {
           <View style={styles.quickGrid}>
             <Pressable
               onPress={() => {
+                setDetailFilter('');
                 setSortPref(savedSorts['__liked__'] ?? DEFAULT_SORT);
                 setActiveView('liked');
               }}
@@ -932,6 +1006,7 @@ export default function LibraryScreen() {
 
             <Pressable
               onPress={() => {
+                setDetailFilter('');
                 setSortPref(savedSorts['__local__'] ?? DEFAULT_SORT);
                 setActiveView('local');
               }}
@@ -1011,6 +1086,7 @@ export default function LibraryScreen() {
               <View style={styles.playlistList}>
                 {orderedPlaylists.map((pl, idx) => {
                   const badge = playlistOriginBadge(pl.origin);
+                  const offlineCount = playlistOfflineCounts[pl.id] ?? 0;
                   return (
                     <Pressable
                       key={pl.id}
@@ -1035,6 +1111,18 @@ export default function LibraryScreen() {
                             <Text style={styles.originBadgeText}>{badge}</Text>
                           </View>
                           <Text style={styles.cardSub}>{pl.track_count} lagu</Text>
+                          {offlineCount > 0 && (
+                            <View style={styles.offlineCountPill}>
+                              <Ionicons
+                                name="checkmark-circle"
+                                size={10}
+                                color={LumeTheme.emerald}
+                              />
+                              <Text style={styles.offlineCountText}>
+                                {offlineCount}/{pl.track_count}
+                              </Text>
+                            </View>
+                          )}
                         </View>
                       </View>
                       {reorderingPlaylists ? (
@@ -1489,6 +1577,40 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 9,
     fontWeight: '800',
+  },
+  offlineCountPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    backgroundColor: 'rgba(16, 185, 129, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.34)',
+  },
+  offlineCountText: {
+    color: '#6EE7B7',
+    fontSize: 9.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  detailSearchBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    height: 40,
+    marginTop: 10,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  detailSearchInput: {
+    flex: 1,
+    color: '#FFFFFF',
+    fontSize: 14,
   },
   plDownloadBtn: {
     width: 34,

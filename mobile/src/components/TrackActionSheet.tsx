@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Image,
   Modal,
@@ -12,14 +13,17 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
+import { useRouter } from 'expo-router';
 import { LumeCore } from '../../modules/lume-core';
 import { usePlayer } from '../context/PlayerContext';
 import { LumeTheme } from '../theme';
 import { isPlaylistEditable, trackArtistDisplay } from '../types';
 
 export function TrackActionSheet() {
+  const router = useRouter();
   const {
     menuTrack,
+    menuTrackContext,
     closeTrackMenu,
     playlists,
     likedUids,
@@ -35,12 +39,14 @@ export function TrackActionSheet() {
 
   const [mode, setMode] = useState<'actions' | 'playlist' | 'rematch'>('actions');
   const [rematchInput, setRematchInput] = useState('');
+  const [resolvingArtist, setResolvingArtist] = useState(false);
 
   if (!menuTrack) return null;
 
   const isLiked = likedUids.has(menuTrack.uid);
   const isOffline = offlineUids.has(menuTrack.uid);
   const isSpotify = 'Spotify' in menuTrack.source;
+  const primaryArtist = menuTrack.artists[0]?.trim() ?? '';
   const editablePlaylists = playlists.filter((p) => isPlaylistEditable(p.origin));
 
   const dismiss = () => {
@@ -54,6 +60,42 @@ export function TrackActionSheet() {
       await LumeCore.addTrackToPlaylist(playlistId, menuTrack);
       await refreshLibraryState();
       Alert.alert('Ditambahkan', `"${menuTrack.title}" masuk ke "${playlistName}".`);
+      dismiss();
+    } catch (err) {
+      Alert.alert('Gagal', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleGoToArtist = async () => {
+    if (!primaryArtist || resolvingArtist || !LumeCore.isAvailable()) return;
+    setResolvingArtist(true);
+    try {
+      const found = await LumeCore.resolveArtistByName(primaryArtist);
+      if (found) {
+        dismiss();
+        router.push({
+          pathname: '/artist/[id]',
+          params: { id: found.id, source: found.source },
+        });
+      } else {
+        Alert.alert('Tidak Ditemukan', `Profil artis "${primaryArtist}" tidak ditemukan.`);
+      }
+    } catch {
+      Alert.alert('Offline', 'Profil artis membutuhkan koneksi internet.');
+    } finally {
+      setResolvingArtist(false);
+    }
+  };
+
+  const handleRemoveFromCurrentPlaylist = async () => {
+    if (!menuTrackContext) return;
+    try {
+      await LumeCore.removeTrackFromPlaylist(
+        menuTrackContext.playlistId,
+        menuTrackContext.position
+      );
+      await refreshLibraryState();
+      menuTrackContext.onRemoved?.();
       dismiss();
     } catch (err) {
       Alert.alert('Gagal', err instanceof Error ? err.message : String(err));
@@ -143,6 +185,22 @@ export function TrackActionSheet() {
                   <Text style={styles.itemText}>Tambahkan ke Playlist</Text>
                 </Pressable>
 
+                {primaryArtist.length > 0 && (
+                  <Pressable
+                    style={({ pressed }) => [styles.item, pressed && styles.itemPressed]}
+                    onPress={() => void handleGoToArtist()}
+                  >
+                    {resolvingArtist ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                    ) : (
+                      <Ionicons name="person-circle-outline" size={21} color="#FFFFFF" />
+                    )}
+                    <Text style={styles.itemText} numberOfLines={1}>
+                      Lihat Artis ({primaryArtist})
+                    </Text>
+                  </Pressable>
+                )}
+
                 <Pressable
                   style={({ pressed }) => [styles.item, pressed && styles.itemPressed]}
                   onPress={async () => {
@@ -180,6 +238,18 @@ export function TrackActionSheet() {
                     {isOffline ? 'Hapus File Offline' : 'Download Offline (Berkendara)'}
                   </Text>
                 </Pressable>
+
+                {menuTrackContext && (
+                  <Pressable
+                    style={({ pressed }) => [styles.item, pressed && styles.itemPressed]}
+                    onPress={() => void handleRemoveFromCurrentPlaylist()}
+                  >
+                    <Ionicons name="remove-circle-outline" size={21} color={LumeTheme.rose} />
+                    <Text style={[styles.itemText, { color: '#FECDD3' }]} numberOfLines={1}>
+                      Hapus dari "{menuTrackContext.playlistName}"
+                    </Text>
+                  </Pressable>
+                )}
 
                 {isSpotify && (
                   <Pressable
@@ -315,7 +385,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 14,
-    paddingVertical: 13,
+    paddingVertical: 12,
     paddingHorizontal: 10,
     borderRadius: 12,
   },
@@ -326,6 +396,7 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 15,
     fontWeight: '600',
+    flexShrink: 1,
   },
   subView: {
     gap: 10,

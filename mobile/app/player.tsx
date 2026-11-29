@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Image,
   LayoutChangeEvent,
+  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -10,8 +12,11 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import { BlurView } from 'expo-blur';
+import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   FadeIn,
   FadeOut,
@@ -19,10 +24,13 @@ import Animated, {
   useSharedValue,
   withSpring,
 } from 'react-native-reanimated';
+import { LumeCore } from '../modules/lume-core';
 import { SyncedLyricsView } from '../src/components/SyncedLyricsView';
 import { usePlaybackProgress, usePlayer } from '../src/context/PlayerContext';
 import { LumeTheme } from '../src/theme';
 import { formatDurationMs, type LyricsData, trackArtistDisplay } from '../src/types';
+
+const SLEEP_PRESETS = [15, 30, 45, 60];
 
 const PlayerLyricsPanel = React.memo(function PlayerLyricsPanel({
   lyrics,
@@ -61,27 +69,78 @@ const PlayerSeekSection = React.memo(function PlayerSeekSection({
 }) {
   const { positionMs, durationMs } = usePlaybackProgress();
   const [barWidth, setBarWidth] = useState(1);
-  const progress = durationMs > 0 ? Math.min(1, Math.max(0, positionMs / durationMs)) : 0;
+  const [scrubMs, setScrubMs] = useState<number | null>(null);
+
+  const displayedMs = scrubMs ?? positionMs;
+  const progress = durationMs > 0 ? Math.min(1, Math.max(0, displayedMs / durationMs)) : 0;
+
+  const panGesture = Gesture.Pan()
+    .runOnJS(true)
+    .minDistance(0)
+    .onBegin((e) => {
+      if (durationMs <= 0) return;
+      const ratio = Math.min(1, Math.max(0, e.x / barWidth));
+      setScrubMs(Math.round(ratio * durationMs));
+    })
+    .onUpdate((e) => {
+      if (durationMs <= 0) return;
+      const ratio = Math.min(1, Math.max(0, e.x / barWidth));
+      setScrubMs(Math.round(ratio * durationMs));
+    })
+    .onEnd((e) => {
+      if (durationMs <= 0) {
+        setScrubMs(null);
+        return;
+      }
+      const ratio = Math.min(1, Math.max(0, e.x / barWidth));
+      const target = Math.round(ratio * durationMs);
+      setScrubMs(null);
+      onSeekToMs(target);
+      Haptics.selectionAsync().catch(() => {});
+    })
+    .onFinalize(() => {
+      setScrubMs(null);
+    });
+
+  const tapGesture = Gesture.Tap()
+    .runOnJS(true)
+    .onEnd((e) => {
+      if (durationMs <= 0) return;
+      const ratio = Math.min(1, Math.max(0, e.x / barWidth));
+      onSeekToMs(Math.round(ratio * durationMs));
+      Haptics.selectionAsync().catch(() => {});
+    });
+
+  const gesture = Gesture.Race(panGesture, tapGesture);
+  const isScrubbing = scrubMs !== null;
 
   return (
     <>
-      <Pressable
-        onLayout={(e: LayoutChangeEvent) =>
-          setBarWidth(Math.max(1, e.nativeEvent.layout.width))
-        }
-        onPress={(e) => {
-          const ratio = Math.min(1, Math.max(0, e.nativeEvent.locationX / barWidth));
-          onSeekToMs(ratio * durationMs);
-        }}
-        style={styles.seekHitArea}
-      >
-        <View style={styles.seekTrack}>
-          <View style={[styles.seekFill, { width: `${progress * 100}%` }]} />
+      <GestureDetector gesture={gesture}>
+        <View
+          onLayout={(e: LayoutChangeEvent) =>
+            setBarWidth(Math.max(1, e.nativeEvent.layout.width))
+          }
+          style={styles.seekHitArea}
+        >
+          <View style={[styles.seekTrack, isScrubbing && styles.seekTrackActive]}>
+            <View style={[styles.seekFill, { width: `${progress * 100}%` }]} />
+          </View>
+          <View
+            pointerEvents="none"
+            style={[
+              styles.seekKnob,
+              isScrubbing && styles.seekKnobActive,
+              { left: `${progress * 100}%` },
+            ]}
+          />
         </View>
-      </Pressable>
+      </GestureDetector>
 
       <View style={styles.timeRow}>
-        <Text style={styles.timeText}>{formatDurationMs(positionMs)}</Text>
+        <Text style={[styles.timeText, isScrubbing && styles.timeTextActive]}>
+          {formatDurationMs(displayedMs)}
+        </Text>
         <Text style={styles.timeText}>{formatDurationMs(durationMs)}</Text>
       </View>
     </>
@@ -99,6 +158,8 @@ export default function PlayerModal() {
     isBuffering,
     shuffle,
     repeat,
+    sleepTimerMode,
+    sleepTimerEndMs,
     lyrics,
     lyricsLoading,
     offlineUids,
@@ -109,6 +170,9 @@ export default function PlayerModal() {
     seekToMs,
     toggleShuffle,
     cycleRepeat,
+    setSleepTimerMinutes,
+    setSleepTimerEndOfTrack,
+    cancelSleepTimer,
     toggleLikeCurrent,
     downloadOffline,
     refreshLyrics,
@@ -116,8 +180,10 @@ export default function PlayerModal() {
   } = usePlayer();
 
   const [showLyrics, setShowLyrics] = useState(false);
+  const [showSleepModal, setShowSleepModal] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [openingArtist, setOpeningArtist] = useState(false);
 
-  // Smooth spring thumb for the Player | Lyrics segmented control + Apple-Music cover art breath.
   const tabProgress = useSharedValue(0);
   const coverScale = useSharedValue(isPlaying ? 1 : 0.93);
 
@@ -136,6 +202,14 @@ export default function PlayerModal() {
       mass: 0.9,
     });
   }, [isPlaying, coverScale]);
+
+  // Refresh sleep timer badge label once every 15s while active.
+  useEffect(() => {
+    if (sleepTimerMode !== 'minutes' || !sleepTimerEndMs) return;
+    setNowTick(Date.now());
+    const id = setInterval(() => setNowTick(Date.now()), 15_000);
+    return () => clearInterval(id);
+  }, [sleepTimerEndMs, sleepTimerMode]);
 
   const thumbStyle = useAnimatedStyle(() => ({
     transform: [{ translateX: tabProgress.value * 82 }],
@@ -159,6 +233,37 @@ export default function PlayerModal() {
   const isLiked = likedUids.has(currentTrack.uid);
   const isOffline = offlineUids.has(currentTrack.uid);
   const isDownloading = downloadingUids.has(currentTrack.uid);
+
+  const sleepLabel =
+    sleepTimerMode === 'end_of_track'
+      ? 'Akhir lagu'
+      : sleepTimerMode === 'minutes' && sleepTimerEndMs
+        ? `${Math.max(1, Math.ceil((sleepTimerEndMs - nowTick) / 60_000))}m`
+        : null;
+
+  const handleOpenArtist = async () => {
+    const primaryArtist = currentTrack.artists[0]?.trim();
+    if (!primaryArtist || openingArtist || !LumeCore.isAvailable()) return;
+    setOpeningArtist(true);
+    try {
+      const found = await LumeCore.resolveArtistByName(primaryArtist);
+      if (found) {
+        router.back();
+        setTimeout(() => {
+          router.push({
+            pathname: '/artist/[id]',
+            params: { id: found.id, source: found.source },
+          });
+        }, 120);
+      } else {
+        Alert.alert('Artis Tidak Ditemukan', `Profil untuk "${primaryArtist}" tidak ditemukan.`);
+      }
+    } catch {
+      Alert.alert('Offline', 'Profil artis membutuhkan koneksi internet.');
+    } finally {
+      setOpeningArtist(false);
+    }
+  };
 
   return (
     <View style={styles.root}>
@@ -262,7 +367,7 @@ export default function PlayerModal() {
               <Text style={styles.trackTitle} numberOfLines={1}>
                 {currentTrack.title}
               </Text>
-              <View style={styles.artistLine}>
+              <Pressable onPress={() => void handleOpenArtist()} style={styles.artistLine}>
                 {currentStream?.is_offline && (
                   <Ionicons name="checkmark-circle" size={14} color={LumeTheme.emerald} />
                 )}
@@ -270,7 +375,12 @@ export default function PlayerModal() {
                   {trackArtistDisplay(currentTrack)}
                   {currentStream?.is_offline ? '  •  Offline' : ''}
                 </Text>
-              </View>
+                {openingArtist ? (
+                  <ActivityIndicator size="small" color="rgba(255,255,255,0.6)" />
+                ) : (
+                  <Ionicons name="chevron-forward" size={13} color="rgba(255,255,255,0.45)" />
+                )}
+              </Pressable>
             </View>
 
             <Pressable
@@ -378,8 +488,107 @@ export default function PlayerModal() {
               {repeat !== 'off' && <View style={styles.activeDot} />}
             </Pressable>
           </View>
+
+          {/* Compact iOS Utility Row: AirPlay / Bluetooth Output + Sleep Timer */}
+          <View style={styles.utilityRow}>
+            <Pressable
+              onPress={() => LumeCore.showAudioRoutePicker()}
+              style={styles.utilityPill}
+              hitSlop={6}
+            >
+              <Ionicons name="radio-outline" size={15} color="rgba(255,255,255,0.85)" />
+              <Text style={styles.utilityText}>Output Audio</Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => setShowSleepModal(true)}
+              style={[styles.utilityPill, sleepLabel !== null && styles.utilityPillActive]}
+              hitSlop={6}
+            >
+              <Ionicons
+                name={sleepLabel ? 'moon' : 'moon-outline'}
+                size={14}
+                color={sleepLabel ? LumeTheme.inkDark : 'rgba(255,255,255,0.85)'}
+              />
+              <Text style={[styles.utilityText, sleepLabel !== null && styles.utilityTextActive]}>
+                {sleepLabel ? `Timer: ${sleepLabel}` : 'Sleep Timer'}
+              </Text>
+            </Pressable>
+          </View>
         </View>
       </SafeAreaView>
+
+      {/* Sleep Timer Bottom Sheet Modal */}
+      <Modal
+        visible={showSleepModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowSleepModal(false)}
+      >
+        <Pressable style={styles.modalBackdrop} onPress={() => setShowSleepModal(false)}>
+          <Pressable onPress={(e) => e.stopPropagation()}>
+            <BlurView intensity={80} tint="dark" style={styles.modalSheet}>
+              <View style={styles.modalHandle} />
+              <Text style={styles.modalTitle}>Sleep Timer</Text>
+              <Text style={styles.modalSub}>
+                Hentikan musik otomatis saat kamu tertidur.
+              </Text>
+
+              <View style={styles.timerGrid}>
+                {SLEEP_PRESETS.map((min) => (
+                  <Pressable
+                    key={min}
+                    onPress={() => {
+                      setSleepTimerMinutes(min);
+                      setShowSleepModal(false);
+                    }}
+                    style={styles.timerPresetBtn}
+                  >
+                    <Text style={styles.timerPresetText}>{min} menit</Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              <Pressable
+                onPress={() => {
+                  setSleepTimerEndOfTrack();
+                  setShowSleepModal(false);
+                }}
+                style={[
+                  styles.timerWideBtn,
+                  sleepTimerMode === 'end_of_track' && styles.timerWideBtnActive,
+                ]}
+              >
+                <Ionicons
+                  name="musical-note-outline"
+                  size={18}
+                  color={sleepTimerMode === 'end_of_track' ? LumeTheme.inkDark : '#FFFFFF'}
+                />
+                <Text
+                  style={[
+                    styles.timerWideText,
+                    sleepTimerMode === 'end_of_track' && styles.timerWideTextActive,
+                  ]}
+                >
+                  Berhenti di Akhir Lagu Ini
+                </Text>
+              </Pressable>
+
+              {sleepTimerMode !== 'off' && (
+                <Pressable
+                  onPress={() => {
+                    cancelSleepTimer();
+                    setShowSleepModal(false);
+                  }}
+                  style={styles.timerCancelBtn}
+                >
+                  <Text style={styles.timerCancelText}>Matikan Sleep Timer</Text>
+                </Pressable>
+              )}
+            </BlurView>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </View>
   );
 }
@@ -488,7 +697,7 @@ const styles = StyleSheet.create({
   },
   coverFrame: {
     width: '100%',
-    maxWidth: 344,
+    maxWidth: 336,
     aspectRatio: 1,
     borderRadius: 26,
     shadowColor: '#000000',
@@ -513,13 +722,13 @@ const styles = StyleSheet.create({
   },
   bottomSection: {
     paddingHorizontal: 24,
-    paddingBottom: 20,
+    paddingBottom: 14,
   },
   metaRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 2,
-    marginBottom: 14,
+    marginBottom: 12,
   },
   trackTitle: {
     color: '#FFFFFF',
@@ -545,7 +754,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   seekHitArea: {
-    paddingVertical: 10,
+    position: 'relative',
+    justifyContent: 'center',
+    height: 28,
   },
   seekTrack: {
     height: 5,
@@ -553,20 +764,46 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255, 255, 255, 0.22)',
     overflow: 'hidden',
   },
+  seekTrackActive: {
+    height: 7,
+    borderRadius: 4,
+  },
   seekFill: {
-    height: 5,
-    borderRadius: 3,
+    height: '100%',
+    borderRadius: 4,
     backgroundColor: '#FFFFFF',
+  },
+  seekKnob: {
+    position: 'absolute',
+    width: 11,
+    height: 11,
+    borderRadius: 5.5,
+    marginLeft: -5.5,
+    backgroundColor: '#FFFFFF',
+    shadowColor: '#000000',
+    shadowOpacity: 0.45,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 1 },
+  },
+  seekKnobActive: {
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    marginLeft: -8,
   },
   timeRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    marginBottom: 18,
+    marginBottom: 14,
   },
   timeText: {
     color: LumeTheme.textSecondary,
     fontSize: 12,
     fontVariant: ['tabular-nums'],
+  },
+  timeTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
   },
   controlsRow: {
     flexDirection: 'row',
@@ -586,9 +823,9 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(255, 255, 255, 0.28)',
   },
   playCircle: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
+    width: 70,
+    height: 70,
+    borderRadius: 35,
     backgroundColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
@@ -624,5 +861,129 @@ const styles = StyleSheet.create({
     color: LumeTheme.inkDark,
     fontSize: 9,
     fontWeight: '900',
+  },
+  utilityRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginTop: 16,
+  },
+  utilityPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 36,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255, 255, 255, 0.09)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  utilityPillActive: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#FFFFFF',
+  },
+  utilityText: {
+    color: 'rgba(255, 255, 255, 0.85)',
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  utilityTextActive: {
+    color: LumeTheme.inkDark,
+    fontWeight: '800',
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.62)',
+    justifyContent: 'flex-end',
+  },
+  modalSheet: {
+    backgroundColor: 'rgba(16, 20, 30, 0.92)',
+    borderTopLeftRadius: 26,
+    borderTopRightRadius: 26,
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    paddingBottom: 38,
+    borderTopWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    overflow: 'hidden',
+    gap: 12,
+  },
+  modalHandle: {
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: 'rgba(255, 255, 255, 0.24)',
+    alignSelf: 'center',
+    marginBottom: 4,
+  },
+  modalTitle: {
+    color: '#FFFFFF',
+    fontSize: 19,
+    fontWeight: '800',
+  },
+  modalSub: {
+    color: LumeTheme.textSecondary,
+    fontSize: 13,
+    marginTop: -4,
+  },
+  timerGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  timerPresetBtn: {
+    width: '48%',
+    height: 46,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.09)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  timerPresetText: {
+    color: '#FFFFFF',
+    fontSize: 14.5,
+    fontWeight: '700',
+  },
+  timerWideBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    height: 46,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+  },
+  timerWideBtnActive: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#FFFFFF',
+  },
+  timerWideText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  timerWideTextActive: {
+    color: LumeTheme.inkDark,
+    fontWeight: '800',
+  },
+  timerCancelBtn: {
+    height: 44,
+    borderRadius: 999,
+    backgroundColor: 'rgba(244, 63, 94, 0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(244, 63, 94, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  timerCancelText: {
+    color: '#FECDD3',
+    fontSize: 14,
+    fontWeight: '700',
   },
 });

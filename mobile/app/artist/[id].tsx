@@ -13,17 +13,17 @@ import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { LumeCore } from '../../modules/lume-core';
 import { AmbientBackdrop } from '../../src/components/AmbientBackdrop';
+import { BatchDownloadBanner } from '../../src/components/BatchDownloadBanner';
 import { TrackRow } from '../../src/components/TrackRow';
 import { usePlayer } from '../../src/context/PlayerContext';
 import { LumeTheme } from '../../src/theme';
 import type { ArtistProfile } from '../../src/types';
 
 export default function ArtistScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, source } = useLocalSearchParams<{ id: string; source?: string }>();
   const router = useRouter();
   const {
     currentTrack,
-    palette,
     offlineUids,
     downloadingUids,
     playTrack,
@@ -38,57 +38,109 @@ export default function ArtistScreen() {
   useEffect(() => {
     if (!id) return;
     setLoading(true);
-    LumeCore.getArtistProfile(id)
-      .then(setProfile)
+    setError(null);
+    const fetcher =
+      source === 'Spotify'
+        ? LumeCore.getSpotifyArtistProfile(id)
+        : LumeCore.getArtistProfile(id);
+    fetcher
+      .then((loaded) => {
+        setProfile(loaded);
+        if (source === 'Spotify' && loaded.top_tracks.length > 0) {
+          LumeCore.enrichSpotifyArtwork(loaded.top_tracks, 16)
+            .then((map) => {
+              if (Object.keys(map).length === 0) return;
+              setProfile((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      top_tracks: prev.top_tracks.map((t) =>
+                        map[t.uid] ? { ...t, artwork_ref: map[t.uid] } : t
+                      ),
+                    }
+                  : prev
+              );
+            })
+            .catch(() => {});
+        }
+      })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
-  }, [id]);
+  }, [id, source]);
 
   return (
     <AmbientBackdrop>
       <SafeAreaView style={styles.root} edges={['top']}>
         <View style={styles.topBar}>
           <Pressable onPress={() => router.back()} style={styles.backBtn}>
-            <Ionicons name="chevron-back" size={24} color="#FFFFFF" />
+            <Ionicons name="chevron-back" size={22} color="#FFFFFF" />
             <Text style={styles.backText}>Kembali</Text>
           </Pressable>
         </View>
 
+        <BatchDownloadBanner />
+
         {loading ? (
-          <ActivityIndicator size="large" color={palette.accent} style={{ marginTop: 64 }} />
+          <ActivityIndicator size="large" color="#FFFFFF" style={{ marginTop: 64 }} />
         ) : error || !profile ? (
           <Text style={styles.error}>{error ?? 'Profil artis tidak ditemukan.'}</Text>
         ) : (
-          <ScrollView contentContainerStyle={styles.content}>
+          <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
             <View style={styles.hero}>
               {profile.avatar_url ? (
                 <Image source={{ uri: profile.avatar_url }} style={styles.avatar} />
               ) : (
                 <View style={[styles.avatar, styles.fallback]}>
-                  <Ionicons name="person" size={44} color={palette.accent} />
+                  <Ionicons name="person" size={44} color="rgba(255,255,255,0.65)" />
                 </View>
               )}
               <Text style={styles.name}>{profile.name}</Text>
               {profile.subscriber_label && (
                 <Text style={styles.sub}>{profile.subscriber_label}</Text>
               )}
+
+              {profile.top_tracks.length > 0 && (
+                <View style={styles.heroBtnRow}>
+                  <Pressable
+                    onPress={() => void playTrack(profile.top_tracks[0], profile.top_tracks, false, false)}
+                    style={styles.playBtn}
+                  >
+                    <Ionicons name="play" size={16} color={LumeTheme.inkDark} />
+                    <Text style={styles.playBtnText}>Putar</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      const rand =
+                        profile.top_tracks[Math.floor(Math.random() * profile.top_tracks.length)];
+                      void playTrack(rand, profile.top_tracks, false, true);
+                    }}
+                    style={styles.glassBtn}
+                  >
+                    <Ionicons name="shuffle" size={16} color="#FFFFFF" />
+                    <Text style={styles.glassBtnText}>Acak</Text>
+                  </Pressable>
+                </View>
+              )}
             </View>
 
             {profile.top_tracks.length > 0 && (
               <View style={styles.section}>
                 <Text style={styles.sectionTitle}>Lagu Populer</Text>
-                {profile.top_tracks.map((track) => (
-                  <TrackRow
-                    key={track.uid}
-                    track={track}
-                    isActive={currentTrack?.uid === track.uid}
-                    isOffline={offlineUids.has(track.uid)}
-                    isDownloading={downloadingUids.has(track.uid)}
-                    onPress={() => void playTrack(track, profile.top_tracks)}
-                    onDownloadPress={() => void downloadOffline(track)}
-                    onLikePress={() => void toggleLikeTrack(track)}
-                  />
-                ))}
+                <View style={styles.glassListBox}>
+                  {profile.top_tracks.map((track, idx) => (
+                    <TrackRow
+                      key={track.uid}
+                      track={track}
+                      rank={idx + 1}
+                      isActive={currentTrack?.uid === track.uid}
+                      isOffline={offlineUids.has(track.uid)}
+                      isDownloading={downloadingUids.has(track.uid)}
+                      onPress={() => void playTrack(track, profile.top_tracks)}
+                      onDownloadPress={() => void downloadOffline(track)}
+                      onLikePress={() => void toggleLikeTrack(track)}
+                    />
+                  ))}
+                </View>
               </View>
             )}
 
@@ -109,7 +161,10 @@ export default function ArtistScreen() {
                         <Pressable
                           key={album.id}
                           onPress={() =>
-                            router.push({ pathname: '/album/[id]', params: { id: album.id } })
+                            router.push({
+                              pathname: '/album/[id]',
+                              params: { id: album.id, source: album.source },
+                            })
                           }
                           style={styles.albumCard}
                         >
@@ -117,7 +172,7 @@ export default function ArtistScreen() {
                             <Image source={{ uri: album.cover_url }} style={styles.albumCover} />
                           ) : (
                             <View style={[styles.albumCover, styles.fallback]}>
-                              <Ionicons name="disc" size={32} color={palette.accent} />
+                              <Ionicons name="disc" size={32} color="rgba(255,255,255,0.6)" />
                             </View>
                           )}
                           <Text style={styles.albumTitle} numberOfLines={1}>
@@ -142,18 +197,88 @@ const styles = StyleSheet.create({
   topBar: { paddingHorizontal: 14, paddingVertical: 8 },
   backBtn: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   backText: { color: '#FFFFFF', fontSize: 15, fontWeight: '600' },
-  error: { color: LumeTheme.rose, textAlign: 'center', marginTop: 40, paddingHorizontal: 24 },
-  content: { paddingHorizontal: 12, paddingBottom: 140 },
-  hero: { alignItems: 'center', paddingVertical: 16, gap: 8 },
-  avatar: { width: 120, height: 120, borderRadius: 60 },
-  fallback: { backgroundColor: LumeTheme.bgElevated, alignItems: 'center', justifyContent: 'center' },
-  name: { color: '#FFFFFF', fontSize: 25, fontWeight: '800', textAlign: 'center' },
+  error: { color: '#FECDD3', textAlign: 'center', marginTop: 40, paddingHorizontal: 24 },
+  content: { paddingBottom: 140 },
+  hero: { alignItems: 'center', paddingVertical: 14, paddingHorizontal: 20, gap: 8 },
+  avatar: {
+    width: 124,
+    height: 124,
+    borderRadius: 62,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.20)',
+  },
+  fallback: {
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  name: {
+    color: '#FFFFFF',
+    fontSize: 26,
+    fontWeight: '800',
+    textAlign: 'center',
+    letterSpacing: -0.4,
+  },
   sub: { color: LumeTheme.textSecondary, fontSize: 13 },
-  section: { marginTop: 18 },
-  sectionTitle: { color: '#FFFFFF', fontSize: 18, fontWeight: '700', paddingHorizontal: 6, marginBottom: 10 },
-  hRow: { gap: 12, paddingHorizontal: 6 },
-  albumCard: { width: 132, gap: 5 },
-  albumCover: { width: 132, height: 132, borderRadius: 14 },
+  heroBtnRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 8,
+    width: '100%',
+    maxWidth: 280,
+  },
+  playBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 42,
+    borderRadius: 999,
+    backgroundColor: '#FFFFFF',
+  },
+  playBtnText: { color: LumeTheme.inkDark, fontWeight: '800', fontSize: 13.5 },
+  glassBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 42,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255, 255, 255, 0.11)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+  },
+  glassBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 13.5 },
+  section: { marginTop: 20 },
+  sectionTitle: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: '800',
+    paddingHorizontal: 18,
+    marginBottom: 10,
+  },
+  glassListBox: {
+    marginHorizontal: 14,
+    paddingVertical: 6,
+    paddingHorizontal: 4,
+    borderRadius: 20,
+    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.10)',
+  },
+  hRow: { gap: 12, paddingHorizontal: 18 },
+  albumCard: {
+    width: 142,
+    gap: 6,
+    padding: 8,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+  },
+  albumCover: { width: 124, height: 124, borderRadius: 12 },
   albumTitle: { color: '#FFFFFF', fontSize: 13, fontWeight: '700' },
   albumYear: { color: LumeTheme.textSecondary, fontSize: 11.5 },
 });

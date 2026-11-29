@@ -1322,6 +1322,28 @@ impl Database {
         )?;
         Ok(total.max(0) as u64)
     }
+
+    pub fn list_playlist_offline_counts(
+        &self,
+    ) -> Result<std::collections::HashMap<String, usize>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pt.playlist_id, COUNT(DISTINCT pt.track_uid) \
+             FROM playlist_tracks pt \
+             INNER JOIN offline_tracks o ON o.track_uid = pt.track_uid \
+             GROUP BY pt.playlist_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let pid: String = row.get(0)?;
+            let cnt: i64 = row.get(1)?;
+            Ok((pid, cnt.max(0) as usize))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (pid, cnt) = row?;
+            map.insert(pid, cnt);
+        }
+        Ok(map)
+    }
 }
 
 #[cfg(test)]
