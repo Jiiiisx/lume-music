@@ -17,6 +17,7 @@ import { LumeCore } from '../../modules/lume-core';
 import {
   DEFAULT_PALETTE,
   isTrackPlayableOffline,
+  type AudioQuality,
   type DynamicPaletteDto,
   type LyricsData,
   type NetworkConnectionType,
@@ -37,6 +38,8 @@ import {
 
 const KEY_DYNAMIC_THEME = 'lume_dynamic_theme_enabled';
 const KEY_MANUAL_OFFLINE = 'lume_manual_offline_mode';
+const KEY_AUDIO_QUALITY = 'lume_audio_quality_v1';
+const KEY_WIFI_ONLY_BG = 'lume_wifi_only_background_v1';
 
 export interface PlaybackProgressSnapshot {
   positionMs: number;
@@ -178,6 +181,8 @@ interface PlayerContextValue {
   batchDownload: BatchDownloadState | null;
   palette: DynamicPaletteDto;
   dynamicThemeEnabled: boolean;
+  audioQuality: AudioQuality;
+  wifiOnlyBackground: boolean;
   menuTrack: Track | null;
   menuTrackContext: TrackMenuContext | null;
   errorMessage: string | null;
@@ -211,9 +216,11 @@ interface PlayerContextValue {
   removeOffline: (trackUid: string) => Promise<void>;
   clearAllOffline: () => Promise<void>;
   refreshOfflineCache: () => Promise<void>;
-  backfillOfflineCoversNow: () => Promise<void>;
+  backfillOfflineCoversNow: (isAuto?: boolean) => Promise<void>;
   refreshLyrics: () => Promise<void>;
   setDynamicThemeEnabled: (enabled: boolean) => Promise<void>;
+  setAudioQuality: (quality: AudioQuality) => Promise<void>;
+  setWifiOnlyBackground: (enabled: boolean) => Promise<void>;
   setManualOfflineMode: (enabled: boolean) => Promise<void>;
   notifyOffline: (message?: string) => void;
   clearOfflineNotice: () => void;
@@ -243,7 +250,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const snap = LumeCore.getNetworkStatus();
     return snap.connectionType ?? 'unknown';
   });
+  const connectionTypeRef = useRef<NetworkConnectionType>(connectionType);
+  connectionTypeRef.current = connectionType;
   const [manualOfflineMode, setManualOfflineModeState] = useState(false);
+  const [audioQuality, setAudioQualityState] = useState<AudioQuality>('standard');
+  const [wifiOnlyBackground, setWifiOnlyBackgroundState] = useState(true);
+  const wifiOnlyBackgroundRef = useRef(true);
+  wifiOnlyBackgroundRef.current = wifiOnlyBackground;
   const [offlineNotice, setOfflineNotice] = useState<OfflineNotice | null>(null);
   const offlineNoticeSeqRef = useRef(0);
   const offlineNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -383,6 +396,23 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
   }, [isDeviceOffline]);
 
+  const setAudioQuality = useCallback(async (quality: AudioQuality) => {
+    setAudioQualityState(quality);
+    prefetchCacheRef.current.clear();
+    await SecureStore.setItemAsync(KEY_AUDIO_QUALITY, quality).catch(() => {});
+    if (LumeCore.isAvailable()) {
+      await LumeCore.setAudioQuality(quality).catch(() => {});
+    }
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }, []);
+
+  const setWifiOnlyBackground = useCallback(async (enabled: boolean) => {
+    setWifiOnlyBackgroundState(enabled);
+    wifiOnlyBackgroundRef.current = enabled;
+    await SecureStore.setItemAsync(KEY_WIFI_ONLY_BG, enabled ? '1' : '0').catch(() => {});
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }, []);
+
   const updateDynamicPalette = useCallback(async (artworkRef: string | null) => {
     if (!dynamicThemeEnabledRef.current || !artworkRef || !LumeCore.isAvailable()) {
       setPalette(DEFAULT_PALETTE);
@@ -456,8 +486,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
   }, [updateDynamicPalette]);
 
-  const backfillOfflineCoversNow = useCallback(async () => {
+  const backfillOfflineCoversNow = useCallback(async (isAuto = false) => {
     if (!LumeCore.isAvailable() || backfillRunningRef.current) return;
+    if (isAuto && wifiOnlyBackgroundRef.current && connectionTypeRef.current === 'cellular') {
+      return;
+    }
     backfillRunningRef.current = true;
     setBackfillingCovers(true);
     try {
@@ -965,11 +998,34 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       })
       .catch(() => {});
 
+    SecureStore.getItemAsync(KEY_AUDIO_QUALITY)
+      .then((val) => {
+        if (!mounted) return;
+        const parsed: AudioQuality =
+          val === 'low' || val === 'high' || val === 'standard' ? val : 'standard';
+        setAudioQualityState(parsed);
+        if (LumeCore.isAvailable()) {
+          void LumeCore.setAudioQuality(parsed).catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    SecureStore.getItemAsync(KEY_WIFI_ONLY_BG)
+      .then((val) => {
+        if (mounted && val === '0') {
+          setWifiOnlyBackgroundState(false);
+          wifiOnlyBackgroundRef.current = false;
+        }
+      })
+      .catch(() => {});
+
     const unsubNetwork = LumeCore.subscribeNetworkStatus((status) => {
       if (!mounted) return;
       const offline = Boolean(status.isOffline);
+      const nextConn = status.connectionType ?? 'unknown';
+      connectionTypeRef.current = nextConn;
       setIsDeviceOffline(offline);
-      setConnectionType(status.connectionType ?? 'unknown');
+      setConnectionType(nextConn);
     });
 
     setAudioModeAsync({
@@ -983,7 +1039,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const player = createAudioPlayer(null, {
       updateInterval: 50,
       keepAudioSessionActive: true,
-      preferredForwardBufferDuration: 30,
+      preferredForwardBufferDuration: 15,
       allowsExternalPlayback: false,
     });
     playerRef.current = player;
@@ -1100,10 +1156,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     void refreshOfflineCache();
     void refreshLibraryState();
 
-    // Gently backfill missing on-disk covers for previously downloaded offline songs when online.
+    // Gently backfill missing on-disk covers for previously downloaded offline songs when online
+    // (automatically deferred on cellular when Wi-Fi Only background mode is enabled).
     const backfillTimer = setTimeout(() => {
       if (mounted && !isOfflineModeRef.current && missingOfflineCoverCountRef.current > 0) {
-        void backfillOfflineCoversNow();
+        void backfillOfflineCoversNow(true);
       }
     }, 1500);
 
@@ -1178,7 +1235,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         !isOfflineModeRef.current &&
         missingOfflineCoverCountRef.current > 0
       ) {
-        void backfillOfflineCoversNow();
+        void backfillOfflineCoversNow(true);
       }
     });
 
@@ -1214,12 +1271,18 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       offlineSmartWarnedRef.current = false;
       clearOfflineNotice();
       if (missingOfflineCoverCountRef.current > 0) {
-        void backfillOfflineCoversNow();
+        void backfillOfflineCoversNow(true);
       }
     } else if (shuffleModeRef.current === 'smart') {
       downgradeSmartToNormal('Koneksi terputus — Smart Shuffle beralih ke Acak biasa.');
     }
-  }, [backfillOfflineCoversNow, clearOfflineNotice, downgradeSmartToNormal, isOfflineMode]);
+  }, [
+    backfillOfflineCoversNow,
+    clearOfflineNotice,
+    connectionType,
+    downgradeSmartToNormal,
+    isOfflineMode,
+  ]);
 
   // Countdown tick for Sleep Timer (only runs when minutes timer is active).
   useEffect(() => {
@@ -1860,6 +1923,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       batchDownload,
       palette,
       dynamicThemeEnabled,
+      audioQuality,
+      wifiOnlyBackground,
       menuTrack,
       menuTrackContext,
       errorMessage,
@@ -1891,6 +1956,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       backfillOfflineCoversNow,
       refreshLyrics,
       setDynamicThemeEnabled,
+      setAudioQuality,
+      setWifiOnlyBackground,
       setManualOfflineMode,
       notifyOffline,
       clearOfflineNotice,
@@ -1932,6 +1999,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       batchDownload,
       palette,
       dynamicThemeEnabled,
+      audioQuality,
+      wifiOnlyBackground,
       menuTrack,
       menuTrackContext,
       errorMessage,
@@ -1963,6 +2032,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       backfillOfflineCoversNow,
       refreshLyrics,
       setDynamicThemeEnabled,
+      setAudioQuality,
+      setWifiOnlyBackground,
       setManualOfflineMode,
       notifyOffline,
       clearOfflineNotice,

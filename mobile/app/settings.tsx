@@ -24,13 +24,23 @@ import {
   syncSpotifyNow,
 } from '../src/services/spotifyAuth';
 import { LumeTheme } from '../src/theme';
-import { formatBytes, type HealthCheckDto } from '../src/types';
+import { formatBytes, type AudioQuality, type HealthCheckDto } from '../src/types';
+
+const QUALITY_OPTIONS: { value: AudioQuality; label: string; desc: string }[] = [
+  { value: 'low', label: 'Hemat', desc: '~64 kbps' },
+  { value: 'standard', label: 'Standar', desc: '~128 kbps' },
+  { value: 'high', label: 'Tinggi', desc: 'Maksimal' },
+];
 
 export default function SettingsModal() {
   const router = useRouter();
   const {
     dynamicThemeEnabled,
     setDynamicThemeEnabled,
+    audioQuality,
+    setAudioQuality,
+    wifiOnlyBackground,
+    setWifiOnlyBackground,
     isDeviceOffline,
     manualOfflineMode,
     isOfflineMode,
@@ -186,6 +196,48 @@ export default function SettingsModal() {
                 value={manualOfflineMode}
                 onValueChange={(v) => void setManualOfflineMode(v)}
                 trackColor={{ false: 'rgba(255,255,255,0.16)', true: LumeTheme.amber }}
+                thumbColor="#FFFFFF"
+              />
+            </View>
+            <View style={styles.divider} />
+            <View>
+              <Text style={styles.rowTitle}>Kualitas Audio Streaming</Text>
+              <Text style={styles.rowDesc}>
+                Pilih Hemat saat pakai kuota seluler untuk memangkas konsumsi data hingga ~50%.
+              </Text>
+              <View style={styles.qualityRow}>
+                {QUALITY_OPTIONS.map((opt) => {
+                  const active = audioQuality === opt.value;
+                  return (
+                    <Pressable
+                      key={opt.value}
+                      onPress={() => void setAudioQuality(opt.value)}
+                      style={[styles.qualityPill, active && styles.qualityPillActive]}
+                    >
+                      <Text style={[styles.qualityLabel, active && styles.qualityLabelActive]}>
+                        {opt.label}
+                      </Text>
+                      <Text style={[styles.qualitySub, active && styles.qualitySubActive]}>
+                        {opt.desc}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+            <View style={styles.divider} />
+            <View style={styles.switchRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.rowTitle}>Tunda Background di Data Seluler</Text>
+                <Text style={styles.rowDesc}>
+                  Hanya jalankan pengunduhan cover otomatis & sinkronisasi cover playlist saat
+                  terhubung ke Wi-Fi.
+                </Text>
+              </View>
+              <Switch
+                value={wifiOnlyBackground}
+                onValueChange={(v) => void setWifiOnlyBackground(v)}
+                trackColor={{ false: 'rgba(255,255,255,0.16)', true: LumeTheme.emerald }}
                 thumbColor="#FFFFFF"
               />
             </View>
@@ -373,6 +425,48 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+  },
+  divider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    marginVertical: 2,
+  },
+  qualityRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+  },
+  qualityPill: {
+    flex: 1,
+    paddingVertical: 9,
+    paddingHorizontal: 8,
+    borderRadius: 14,
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  qualityPillActive: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#FFFFFF',
+  },
+  qualityLabel: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  qualityLabelActive: {
+    color: LumeTheme.inkDark,
+    fontWeight: '800',
+  },
+  qualitySub: {
+    color: LumeTheme.textMuted,
+    fontSize: 11,
+    marginTop: 2,
+  },
+  qualitySubActive: {
+    color: 'rgba(10, 12, 18, 0.72)',
+    fontWeight: '600',
   },
   rowTitle: {
     color: '#FFFFFF',

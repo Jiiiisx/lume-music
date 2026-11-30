@@ -548,5 +548,11 @@ public class LumeCoreModule: Module {
         )
       }
     }
+
+    AsyncFunction("setAudioQuality") { (quality: String, promise: Promise) in
+      self.runAsyncVoid(promise) { core in
+        try core.setAudioQuality(quality: quality)
+      }
+    }
   }
 }

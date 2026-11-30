@@ -3,7 +3,7 @@ use std::path::Path;
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input, toggler};
 use iced::{Alignment, Background, Color, Element, Length};
 use lume_providers::{SpotifyAccountTier, SPOTIFY_WEB_API_REDIRECT_URI};
-use lume_storage::{AppConfig, GlassmorphismMode, LyricsVisualMode};
+use lume_storage::{AppConfig, AudioQuality, GlassmorphismMode, LyricsVisualMode};
 
 use crate::theme::{AccentTheme, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD};
 use crate::views::{Message, SpotifySettingsProps};
@@ -90,6 +90,49 @@ pub fn view_settings<'a>(
             .size(16)
             .font(FONT_SEMIBOLD)
             .color(TEXT_PRIMARY),
+        text("Streaming Audio Quality & Bandwidth")
+            .size(14)
+            .font(FONT_SEMIBOLD)
+            .color(TEXT_PRIMARY),
+        text("Completed tracks are cached locally (up to 300 MB LRU) so repeats and replays use 0 internet data.")
+            .size(12)
+            .color(TEXT_SECONDARY),
+        row![
+            button(text(AudioQuality::Low.label()).size(12).font(FONT_MEDIUM))
+                .padding([8, 14])
+                .style(glass_button_style(
+                    config.audio_quality == AudioQuality::Low,
+                    accent,
+                ))
+                .on_press(Message::SetAudioQuality(AudioQuality::Low)),
+            button(text(AudioQuality::Standard.label()).size(12).font(FONT_MEDIUM))
+                .padding([8, 14])
+                .style(glass_button_style(
+                    config.audio_quality == AudioQuality::Standard,
+                    accent,
+                ))
+                .on_press(Message::SetAudioQuality(AudioQuality::Standard)),
+            button(text(AudioQuality::High.label()).size(12).font(FONT_MEDIUM))
+                .padding([8, 14])
+                .style(glass_button_style(
+                    config.audio_quality == AudioQuality::High,
+                    accent,
+                ))
+                .on_press(Message::SetAudioQuality(AudioQuality::High)),
+            button(
+                row![
+                    icon_trash(12.0, ICON_LIGHT),
+                    text("Clear Audio Cache").size(12).font(FONT_MEDIUM),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 14])
+            .style(glass_button_style(false, accent))
+            .on_press(Message::ClearAudioCache),
+        ]
+        .spacing(8)
+        .wrap(),
         toggler(config.prefer_youtube_fallback)
             .label("Prefer YouTube Music Fallback when playing Spotify tracks")
             .on_toggle(Message::SetPreferYoutubeFallback)

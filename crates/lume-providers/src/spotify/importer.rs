@@ -15,6 +15,27 @@ pub fn upgrade_spotify_album_art_url(url: &str) -> String {
     }
 }
 
+/// Returns a bandwidth-saving smaller cover URL for list thumbnails (`target_px <= 320`) or
+/// palette extraction (`target_px <= 96`) across Google (`lh3.googleusercontent.com`) and
+/// Spotify (`i.scdn.co/image/ab67616d...`) CDNs, leaving non-matching/local URLs untouched.
+pub fn compact_artwork_url(url: &str, target_px: u32) -> String {
+    let trimmed = url.trim();
+    if trimmed.contains("googleusercontent.com") {
+        return crate::ytm::resize_ytm_cover_url(trimmed, target_px.max(64));
+    }
+    if trimmed.contains("i.scdn.co/image/ab67616d") {
+        if target_px <= 96 {
+            return trimmed
+                .replace("ab67616d0000b273", "ab67616d00004851")
+                .replace("ab67616d00001e02", "ab67616d00004851");
+        }
+        if target_px <= 320 {
+            return trimmed.replace("ab67616d0000b273", "ab67616d00001e02");
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Returns true when a Spotify track is missing its own album cover art (e.g. `None`, or still
 /// carrying a playlist cover like `ab67706c` / `ab67706f` / `mosaic.scdn.co` instead of an
 /// official `ab67616d` album artwork hash).

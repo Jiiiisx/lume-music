@@ -153,6 +153,7 @@ impl AudioBackend for RodioAudioBackend {
             // seekable reader on the same temp buffer now that the user requested a seek.
             if let Some(meta) = &self.stream_meta {
                 if !meta.state.is_finished() {
+                    meta.state.request_full_download();
                     return Err(
                         "Stream is still buffering in background; seek will be ready in a few seconds."
                             .to_string(),

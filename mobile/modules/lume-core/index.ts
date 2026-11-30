@@ -3,6 +3,7 @@ import type {
   AlbumDetail,
   ArtistProfile,
   ArtistSummary,
+  AudioQuality,
   DynamicPaletteDto,
   HealthCheckDto,
   LyricsData,
@@ -76,6 +77,7 @@ interface NativeLumeCoreModule {
     excludeTracksJson: string,
     limit: number
   ): Promise<string>;
+  setAudioQuality?(quality: string): Promise<void>;
   setKeepScreenAwake(enabled: boolean): void;
   showAudioRoutePicker(): void;
   enableRemoteTrackCommands(): void;
@@ -365,6 +367,11 @@ export const LumeCore = {
         limit
       )
     ) as Track[];
+  },
+
+  async setAudioQuality(quality: AudioQuality): Promise<void> {
+    if (!native?.setAudioQuality) return;
+    await native.setAudioQuality(quality);
   },
 
   setKeepScreenAwake(enabled: boolean): void {

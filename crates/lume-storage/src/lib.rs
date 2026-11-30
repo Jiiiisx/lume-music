@@ -8,6 +8,7 @@ pub use art_cache::ArtCache;
 pub use config::{
     AppConfig, GlassmorphismMode, LyricsVisualMode, PlaylistSort, PlaylistSortField, SortDirection,
 };
+pub use lume_core::AudioQuality;
 pub use db::{
     CachedChart, Database, LyricsCacheLookup, OfflineTrackRecord, PendingMutation, PlaybackSession,
     YtMapping, NEGATIVE_LYRICS_TTL_S, WEEKLY_CHARTS_TTL_S,

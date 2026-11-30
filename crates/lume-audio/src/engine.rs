@@ -1,18 +1,20 @@
 use std::path::PathBuf;
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lume_core::PlaybackStatus;
+use lume_core::{AudioQuality, PlaybackStatus};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 use crate::backend::{AudioBackend, RodioAudioBackend};
 use crate::commands::{AudioCommand, AudioEvent};
 use crate::spotify::{LibrespotBackend, SpotifyBackend, SpotifyEventSink, SpotifyPlaybackEvent};
 use crate::stream::{
-    allocate_stream_temp_path, build_stream_http_client, cleanup_stale_stream_files,
-    default_stream_cache_dir, download_http_stream, download_yt_dlp_stream, ActiveHttpStream,
-    ProgressiveStreamReader, StreamBufferState, DEFAULT_PREBUFFER_BYTES,
+    allocate_stream_temp_path, audio_cache_key, build_stream_http_client,
+    cleanup_stale_stream_files, default_audio_cache_dir, default_stream_cache_dir,
+    download_http_stream, download_yt_dlp_stream, ActiveHttpStream, AudioStreamCache,
+    ProgressiveStreamReader, StreamBufferState, DEFAULT_AUDIO_CACHE_MAX_BYTES,
+    DEFAULT_PREBUFFER_BYTES,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,9 +50,11 @@ pub struct AudioEngineHandle {
 impl AudioEngineHandle {
     pub fn spawn() -> Result<(Self, Receiver<AudioEvent>), String> {
         let backend = RodioAudioBackend::new()?;
-        Ok(Self::spawn_with_backend_and_cache_dir(
+        Ok(Self::spawn_with_backends_and_audio_cache(
             Box::new(backend),
+            Box::new(LibrespotBackend::new()),
             default_stream_cache_dir(),
+            Some((default_audio_cache_dir(), DEFAULT_AUDIO_CACHE_MAX_BYTES)),
         ))
     }
 
@@ -76,13 +80,32 @@ impl AudioEngineHandle {
         spotify: Box<dyn SpotifyBackend + Send>,
         cache_dir: PathBuf,
     ) -> (Self, Receiver<AudioEvent>) {
+        Self::spawn_with_backends_and_audio_cache(backend, spotify, cache_dir, None)
+    }
+
+    pub fn spawn_with_backends_and_audio_cache(
+        backend: Box<dyn AudioBackend + Send>,
+        spotify: Box<dyn SpotifyBackend + Send>,
+        cache_dir: PathBuf,
+        audio_cache_cfg: Option<(PathBuf, u64)>,
+    ) -> (Self, Receiver<AudioEvent>) {
         let (msg_tx, msg_rx) = std::sync::mpsc::sync_channel::<WorkerMsg>(128);
         let (evt_tx, evt_rx) = channel::<AudioEvent>(256);
         let worker_tx = msg_tx.clone();
 
         std::thread::Builder::new()
             .name("lume-audio-worker".to_string())
-            .spawn(move || run_worker(backend, spotify, cache_dir, worker_tx, msg_rx, evt_tx))
+            .spawn(move || {
+                run_worker(
+                    backend,
+                    spotify,
+                    cache_dir,
+                    audio_cache_cfg,
+                    worker_tx,
+                    msg_rx,
+                    evt_tx,
+                )
+            })
             .expect("failed to spawn lume-audio-worker thread");
 
         (Self { tx: msg_tx }, evt_rx)
@@ -102,6 +125,7 @@ struct WorkerState {
     duration_ms: u64,
     volume: f32,
     muted: bool,
+    audio_quality: AudioQuality,
     ended_emitted: bool,
     last_tick: Instant,
     load_gen: u64,
@@ -117,6 +141,7 @@ impl Default for WorkerState {
             duration_ms: 0,
             volume: 1.0,
             muted: false,
+            audio_quality: AudioQuality::Standard,
             ended_emitted: false,
             last_tick: Instant::now(),
             load_gen: 0,
@@ -142,6 +167,7 @@ struct StreamRuntime {
     rt: tokio::runtime::Runtime,
     http: reqwest::Client,
     cache_dir: PathBuf,
+    audio_cache: Option<Arc<Mutex<AudioStreamCache>>>,
     worker_tx: std::sync::mpsc::SyncSender<WorkerMsg>,
 }
 
@@ -367,6 +393,26 @@ fn handle_command(
             backend.stop();
             state.active_backend = ActiveBackendKind::Rodio;
 
+            // Persistent LRU audio cache hit: play straight from disk with 0 network bytes!
+            let cache_key = audio_cache_key(&track_uid, state.audio_quality);
+            if let Some(cached_path) = stream_rt
+                .audio_cache
+                .as_ref()
+                .and_then(|c| c.lock().ok().and_then(|mut g| g.get_path(&cache_key)))
+            {
+                if let Ok(probed_ms) = backend.load_local(&cached_path) {
+                    let effective_vol = if state.muted { 0.0 } else { state.volume };
+                    backend.set_volume(effective_vol);
+                    state.current_uid = Some(track_uid);
+                    state.duration_ms = probed_ms.filter(|&d| d > 0).unwrap_or(duration_ms);
+                    state.ended_emitted = false;
+                    state.status = PlaybackStatus::Playing;
+                    state.last_tick = Instant::now();
+                    emit(evt_tx, AudioEvent::StateChanged(PlaybackStatus::Playing));
+                    return true;
+                }
+            }
+
             let temp_path = match allocate_stream_temp_path(&stream_rt.cache_dir) {
                 Ok(p) => p,
                 Err(e) => {
@@ -391,7 +437,9 @@ fn handle_command(
             let tx_ready = stream_rt.worker_tx.clone();
             let tx_err = stream_rt.worker_tx.clone();
             let path_for_task = temp_path.clone();
+            let path_for_cache = temp_path.clone();
             let state_for_task = Arc::clone(&buf_state);
+            let audio_cache = stream_rt.audio_cache.clone();
 
             let task = stream_rt.rt.spawn(async move {
                 let ready_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -416,10 +464,24 @@ fn handle_command(
                 )
                 .await;
 
-                if let Err(error) = result {
-                    let sent_ready = ready_flag.load(std::sync::atomic::Ordering::Acquire);
-                    if !sent_ready && !state_for_task.is_cancelled() {
-                        let _ = tx_err.send(WorkerMsg::StreamError { gen, error });
+                match result {
+                    Ok(()) => {
+                        if !state_for_task.is_cancelled() && state_for_task.is_finished() {
+                            if let Some(cache) = audio_cache {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Ok(mut guard) = cache.lock() {
+                                        let _ = guard.promote_from_file(&cache_key, &path_for_cache);
+                                    }
+                                })
+                                .await;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let sent_ready = ready_flag.load(std::sync::atomic::Ordering::Acquire);
+                        if !sent_ready && !state_for_task.is_cancelled() {
+                            let _ = tx_err.send(WorkerMsg::StreamError { gen, error });
+                        }
                     }
                 }
             });
@@ -441,6 +503,25 @@ fn handle_command(
             spotify.stop();
             backend.stop();
             state.active_backend = ActiveBackendKind::Rodio;
+
+            let cache_key = audio_cache_key(&track_uid, state.audio_quality);
+            if let Some(cached_path) = stream_rt
+                .audio_cache
+                .as_ref()
+                .and_then(|c| c.lock().ok().and_then(|mut g| g.get_path(&cache_key)))
+            {
+                if let Ok(probed_ms) = backend.load_local(&cached_path) {
+                    let effective_vol = if state.muted { 0.0 } else { state.volume };
+                    backend.set_volume(effective_vol);
+                    state.current_uid = Some(track_uid);
+                    state.duration_ms = probed_ms.filter(|&d| d > 0).unwrap_or(duration_ms);
+                    state.ended_emitted = false;
+                    state.status = PlaybackStatus::Playing;
+                    state.last_tick = Instant::now();
+                    emit(evt_tx, AudioEvent::StateChanged(PlaybackStatus::Playing));
+                    return true;
+                }
+            }
 
             let temp_path = match allocate_stream_temp_path(&stream_rt.cache_dir) {
                 Ok(p) => p,
@@ -465,7 +546,9 @@ fn handle_command(
             let tx_ready = stream_rt.worker_tx.clone();
             let tx_err = stream_rt.worker_tx.clone();
             let path_for_task = temp_path.clone();
+            let path_for_cache = temp_path.clone();
             let state_for_task = Arc::clone(&buf_state);
+            let audio_cache = stream_rt.audio_cache.clone();
 
             let task = stream_rt.rt.spawn(async move {
                 let ready_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -491,10 +574,24 @@ fn handle_command(
                 )
                 .await;
 
-                if let Err(error) = result {
-                    let sent_ready = ready_flag.load(std::sync::atomic::Ordering::Acquire);
-                    if !sent_ready && !state_for_task.is_cancelled() {
-                        let _ = tx_err.send(WorkerMsg::StreamError { gen, error });
+                match result {
+                    Ok(()) => {
+                        if !state_for_task.is_cancelled() && state_for_task.is_finished() {
+                            if let Some(cache) = audio_cache {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Ok(mut guard) = cache.lock() {
+                                        let _ = guard.promote_from_file(&cache_key, &path_for_cache);
+                                    }
+                                })
+                                .await;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let sent_ready = ready_flag.load(std::sync::atomic::Ordering::Acquire);
+                        if !sent_ready && !state_for_task.is_cancelled() {
+                            let _ = tx_err.send(WorkerMsg::StreamError { gen, error });
+                        }
                     }
                 }
             });
@@ -536,6 +633,27 @@ fn handle_command(
                 stream_rt.rt.handle(),
                 on_event,
             );
+            true
+        }
+        AudioCommand::SetAudioQuality(quality) => {
+            state.audio_quality = quality;
+            spotify.set_quality(quality);
+            true
+        }
+        AudioCommand::EvictAudioCache(track_uid) => {
+            if let Some(cache) = &stream_rt.audio_cache {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.evict_track_uid(&track_uid);
+                }
+            }
+            true
+        }
+        AudioCommand::ClearAudioCache => {
+            if let Some(cache) = &stream_rt.audio_cache {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.clear();
+                }
+            }
             true
         }
         AudioCommand::DisconnectSpotify => {
@@ -650,6 +768,7 @@ fn run_worker(
     mut backend: Box<dyn AudioBackend + Send>,
     mut spotify: Box<dyn SpotifyBackend + Send>,
     cache_dir: PathBuf,
+    audio_cache_cfg: Option<(PathBuf, u64)>,
     worker_tx: std::sync::mpsc::SyncSender<WorkerMsg>,
     msg_rx: std::sync::mpsc::Receiver<WorkerMsg>,
     evt_tx: Sender<AudioEvent>,
@@ -663,10 +782,14 @@ fn run_worker(
         .build()
         .expect("failed to build audio HTTP runtime");
 
+    let audio_cache = audio_cache_cfg
+        .map(|(dir, budget)| Arc::new(Mutex::new(AudioStreamCache::new(dir, budget))));
+
     let stream_rt = StreamRuntime {
         rt,
         http: build_stream_http_client(),
         cache_dir: cache_dir.clone(),
+        audio_cache,
         worker_tx,
     };
 
@@ -1497,5 +1620,165 @@ mod tests {
             other => panic!("expected SpotifyFallbackNeeded, got {other:?}"),
         }
         handle.send(AudioCommand::Shutdown).unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistent_audio_cache_serves_replays_with_zero_http_and_respects_quality_and_eviction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let wav = Arc::new(build_wav_bytes());
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let wav_srv = Arc::clone(&wav);
+        let hits_srv = Arc::clone(&http_hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::AcqRel);
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav_srv.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&wav_srv).await;
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let temp_dir = dir.path().join("tmp");
+        let audio_cache_dir = dir.path().join("audio_cache");
+        let (rodio_be, rodio_st) = MockAudioBackend::new();
+        let (sp_be, _sp_st) = MockSpotifyBackend::new();
+        let (handle, mut rx) = AudioEngineHandle::spawn_with_backends_and_audio_cache(
+            Box::new(rodio_be),
+            Box::new(sp_be),
+            temp_dir,
+            Some((audio_cache_dir.clone(), 10 * 1024 * 1024)),
+        );
+
+        let url = format!("http://{addr}/song.wav");
+
+        // 1st play: cache miss -> fetches over HTTP (http_hits == 1) and promotes to audio cache.
+        handle
+            .send(AudioCommand::LoadHttpStream {
+                url: url.clone(),
+                track_uid: "ytm:repeat_song".into(),
+                duration_ms: 1_000,
+                mime_hint: Some("wav".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            AudioEvent::StateChanged(PlaybackStatus::Buffering)
+        );
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            AudioEvent::StateChanged(PlaybackStatus::Playing)
+        );
+        assert_eq!(http_hits.load(Ordering::Acquire), 1);
+
+        // Wait briefly for the background promotion copy into audio_cache_dir to finish.
+        for _ in 0..40 {
+            if crate::stream::cached_audio_path_if_present(
+                &audio_cache_dir,
+                "ytm:repeat_song",
+                AudioQuality::Standard,
+            )
+            .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            crate::stream::cached_audio_path_if_present(
+                &audio_cache_dir,
+                "ytm:repeat_song",
+                AudioQuality::Standard,
+            )
+            .is_some(),
+            "completed HTTP stream must be promoted to persistent AudioStreamCache"
+        );
+
+        // 2nd play (Repeat One / replay): cache hit -> loads locally with ZERO HTTP requests!
+        handle
+            .send(AudioCommand::LoadHttpStream {
+                url: url.clone(),
+                track_uid: "ytm:repeat_song".into(),
+                duration_ms: 1_000,
+                mime_hint: Some("wav".into()),
+            })
+            .unwrap();
+        loop {
+            match rx.recv().await.unwrap() {
+                AudioEvent::StateChanged(PlaybackStatus::Playing) => break,
+                AudioEvent::PositionTick { .. } => continue,
+                other => panic!("expected direct Playing on cache hit, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            http_hits.load(Ordering::Acquire),
+            1,
+            "replay must hit persistent disk cache with 0 new HTTP requests"
+        );
+        assert_eq!(rodio_st.lock().unwrap().loaded.len(), 1);
+
+        // Switching to AudioQuality::Low must NOT reuse the Standard cache entry.
+        handle
+            .send(AudioCommand::SetAudioQuality(AudioQuality::Low))
+            .unwrap();
+        handle
+            .send(AudioCommand::LoadHttpStream {
+                url: url.clone(),
+                track_uid: "ytm:repeat_song".into(),
+                duration_ms: 1_000,
+                mime_hint: Some("wav".into()),
+            })
+            .unwrap();
+        loop {
+            match rx.recv().await.unwrap() {
+                AudioEvent::StateChanged(PlaybackStatus::Playing) => break,
+                AudioEvent::StateChanged(PlaybackStatus::Buffering)
+                | AudioEvent::PositionTick { .. } => continue,
+                other => panic!("unexpected event on quality switch: {other:?}"),
+            }
+        }
+        assert_eq!(http_hits.load(Ordering::Acquire), 2);
+
+        // EvictAudioCache removes all quality variants so next play re-fetches.
+        handle
+            .send(AudioCommand::EvictAudioCache("ytm:repeat_song".into()))
+            .unwrap();
+        handle
+            .send(AudioCommand::SetAudioQuality(AudioQuality::Standard))
+            .unwrap();
+        handle
+            .send(AudioCommand::LoadHttpStream {
+                url,
+                track_uid: "ytm:repeat_song".into(),
+                duration_ms: 1_000,
+                mime_hint: Some("wav".into()),
+            })
+            .unwrap();
+        loop {
+            match rx.recv().await.unwrap() {
+                AudioEvent::StateChanged(PlaybackStatus::Playing) => break,
+                AudioEvent::StateChanged(PlaybackStatus::Buffering)
+                | AudioEvent::PositionTick { .. } => continue,
+                other => panic!("unexpected event after eviction: {other:?}"),
+            }
+        }
+        assert_eq!(http_hits.load(Ordering::Acquire), 3);
+
+        handle.send(AudioCommand::Shutdown).unwrap();
+        server.abort();
     }
 }

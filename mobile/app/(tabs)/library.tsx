@@ -76,6 +76,8 @@ export default function LibraryScreen() {
     offlineUids,
     downloadingUids,
     isOfflineMode,
+    connectionType,
+    wifiOnlyBackground,
     playTrack,
     downloadOffline,
     downloadPlaylistOffline,
@@ -200,11 +202,13 @@ export default function LibraryScreen() {
 
   // Progressively enrich missing Spotify album artwork (Exportify CSV & public URL imports)
   // via Spotify's unauthenticated oEmbed endpoint (matching Lume Desktop), caching results in SQLite.
+  // Respects cellular data saver (Wi-Fi Only background mode) and caps automatic enrichment per view.
   useEffect(() => {
     if (!LumeCore.isAvailable() || isOfflineMode) return;
+    if (wifiOnlyBackground && connectionType === 'cellular') return;
     if (activeView !== 'playlist' && activeView !== 'liked') return;
 
-    const initialTracks = activeView === 'liked' ? likedTracks : selectedTracks;
+    const initialTracks = (activeView === 'liked' ? likedTracks : selectedTracks).slice(0, 48);
     if (!initialTracks.some(needsSpotifyArt)) return;
 
     const runId = ++enrichRunRef.current;
@@ -258,9 +262,9 @@ export default function LibraryScreen() {
     return () => {
       cancelled = true;
     };
-    // Trigger once per opened playlist / liked view (and resume when returning online).
+    // Trigger once per opened playlist / liked view (and resume when returning online / to Wi-Fi).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeView, isOfflineMode, selectedPlaylist?.id]);
+  }, [activeView, connectionType, isOfflineMode, selectedPlaylist?.id, wifiOnlyBackground]);
 
   const handleImportUrl = async () => {
     const trimmed = importUrl.trim();

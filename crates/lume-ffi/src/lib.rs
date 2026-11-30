@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lume_core::{
-    ArtistProfile, CatalogSource, PlaybackSourceUsed, RemotePlaylistDetail, ResolvedStream, Track,
-    TrackSource,
+    ArtistProfile, AudioQuality, CatalogSource, PlaybackSourceUsed, RemotePlaylistDetail,
+    ResolvedStream, Track, TrackSource,
 };
 use lume_providers::{
-    build_authorize_url, canonical_playlist_url, canonical_ytm_playlist_url,
+    build_authorize_url, canonical_playlist_url, canonical_ytm_playlist_url, compact_artwork_url,
     exchange_authorization_code, fetch_spotify_album_embed, fetch_spotify_artist_embed,
     fetch_spotify_chart_tracks, fetch_spotify_track_oembed_cover, import_spotify_playlist_url,
     needs_spotify_album_artwork, parse_exportify_csv, refresh_spotify_token,
@@ -134,6 +134,16 @@ pub struct LumeMobileCore {
     offline_dir: PathBuf,
     local_audio_dir: PathBuf,
     art_cache_dir: PathBuf,
+    palette_cache: Mutex<HashMap<String, DynamicPaletteDto>>,
+}
+
+fn fnv1a_64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in input.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 fn sanitize_filename(uid: &str) -> String {
@@ -761,6 +771,7 @@ impl LumeMobileCore {
             offline_dir,
             local_audio_dir,
             art_cache_dir,
+            palette_cache: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -1773,16 +1784,45 @@ impl LumeMobileCore {
         to_json(&catalog)
     }
 
-    /// Extracts WCAG-safe dynamic album-art glassmorphism colors (matching Lume Desktop).
+    /// Updates the preferred YouTube Music audio streaming quality (`low`, `standard`, `high`).
+    pub fn set_audio_quality(&self, quality: String) -> Result<(), LumeFfiError> {
+        self.ytm.set_audio_quality(AudioQuality::from_str_lossy(&quality));
+        Ok(())
+    }
+
+    /// Extracts WCAG-safe dynamic album-art glassmorphism colors (matching Lume Desktop),
+    /// backed by an in-memory + on-disk JSON palette cache and compact 64-96px cover fetches so
+    /// replaying tracks never re-downloads HD cover art just for palette extraction.
     pub fn extract_palette_json(&self, artwork_ref: String) -> Result<String, LumeFfiError> {
         let trimmed = artwork_ref.trim();
         if trimmed.is_empty() {
             return to_json(&default_dynamic_palette());
         }
 
+        if let Ok(guard) = self.palette_cache.lock() {
+            if let Some(hit) = guard.get(trimmed) {
+                return to_json(hit);
+            }
+        }
+
+        let palette_dir = self.art_cache_dir.join("palettes");
+        let palette_file = palette_dir.join(format!("{}.json", fnv1a_64_hex(trimmed)));
+        if let Ok(raw) = std::fs::read_to_string(&palette_file) {
+            if let Ok(cached) = serde_json::from_str::<DynamicPaletteDto>(&raw) {
+                if let Ok(mut guard) = self.palette_cache.lock() {
+                    if guard.len() >= 256 {
+                        guard.clear();
+                    }
+                    guard.insert(trimmed.to_string(), cached.clone());
+                }
+                return to_json(&cached);
+            }
+        }
+
         let bytes = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let fetch_url = compact_artwork_url(trimmed, 96);
             self.runtime.block_on(async {
-                match self.http.get(trimmed).send().await {
+                match self.http.get(&fetch_url).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default()
                     }
@@ -1794,7 +1834,22 @@ impl LumeMobileCore {
             std::fs::read(path).unwrap_or_default()
         };
 
-        to_json(&extract_palette_from_bytes(&bytes))
+        let extracted = extract_palette_from_bytes(&bytes);
+        if !bytes.is_empty() {
+            if let Ok(mut guard) = self.palette_cache.lock() {
+                if guard.len() >= 256 {
+                    guard.clear();
+                }
+                guard.insert(trimmed.to_string(), extracted.clone());
+            }
+            if std::fs::create_dir_all(&palette_dir).is_ok() {
+                if let Ok(serialized) = serde_json::to_string(&extracted) {
+                    let _ = std::fs::write(&palette_file, serialized);
+                }
+            }
+        }
+
+        to_json(&extracted)
     }
 
     /// Fetches genuine 640×640 HD Spotify album artwork via Spotify's unauthenticated oEmbed
@@ -2465,5 +2520,87 @@ mod tests {
         }
         core.delete_offline_track(track.uid.clone()).unwrap();
         assert!(!real_audio.exists());
+    }
+
+    #[test]
+    fn extract_palette_caches_in_memory_and_persists_on_disk_across_restarts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut img = image::RgbaImage::new(16, 16);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([220, 48, 64, 255]);
+        }
+        let mut png_cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png_cursor, image::ImageFormat::Png)
+            .unwrap();
+        let png_bytes = Arc::new(png_cursor.into_inner());
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (addr, server_handle) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = Arc::clone(&png_bytes);
+            let hits_srv = Arc::clone(&hits);
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    hits_srv.fetch_add(1, Ordering::AcqRel);
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                }
+            });
+            (addr, handle)
+        });
+
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data").to_string_lossy().into_owned();
+        let cache_dir = dir.path().join("cache").to_string_lossy().into_owned();
+        let art_url = format!("http://{addr}/cover.png");
+
+        let core1 = LumeMobileCore::new(data_dir.clone(), cache_dir.clone()).unwrap();
+        core1.set_audio_quality("low".into()).unwrap();
+        assert_eq!(core1.ytm.audio_quality(), AudioQuality::Low);
+        core1.set_audio_quality("high".into()).unwrap();
+        assert_eq!(core1.ytm.audio_quality(), AudioQuality::High);
+
+        // 1st call: fetches cover over HTTP once.
+        let p1: DynamicPaletteDto =
+            serde_json::from_str(&core1.extract_palette_json(art_url.clone()).unwrap()).unwrap();
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // 2nd call in same process: in-memory cache hit -> 0 extra HTTP requests.
+        let p2: DynamicPaletteDto =
+            serde_json::from_str(&core1.extract_palette_json(art_url.clone()).unwrap()).unwrap();
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+        assert_eq!(p1.accent, p2.accent);
+        assert_eq!(p1.bg_top, p2.bg_top);
+
+        // 3rd call in a brand-new LumeMobileCore instance (simulating cold app restart):
+        // on-disk JSON palette cache hit -> still 0 extra HTTP requests!
+        drop(core1);
+        let core2 = LumeMobileCore::new(data_dir, cache_dir).unwrap();
+        let p3: DynamicPaletteDto =
+            serde_json::from_str(&core2.extract_palette_json(art_url).unwrap()).unwrap();
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            1,
+            "cold restart must serve palette from disk cache without hitting network"
+        );
+        assert_eq!(p1.accent, p3.accent);
+        assert_eq!(p1.bg_top, p3.bg_top);
+
+        server_handle.abort();
     }
 }

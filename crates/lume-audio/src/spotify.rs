@@ -13,6 +13,7 @@ use librespot_playback::mixer::softmixer::SoftMixer;
 use librespot_playback::mixer::{Mixer, MixerConfig};
 use librespot_playback::player::{Player, PlayerEvent};
 use librespot_playback::{NUM_CHANNELS, SAMPLE_RATE};
+use lume_core::AudioQuality;
 
 /// Events forwarded asynchronously from the Spotify playback backend into the audio worker.
 #[derive(Debug, Clone)]
@@ -62,6 +63,7 @@ pub trait SpotifyBackend: Send {
     fn stop(&mut self);
     fn seek(&mut self, pos_ms: u64);
     fn set_volume(&mut self, volume: f32);
+    fn set_quality(&mut self, _quality: AudioQuality) {}
     fn disconnect(&mut self);
 }
 
@@ -149,6 +151,15 @@ pub struct LibrespotBackend {
     sink_stop_flag: Arc<AtomicBool>,
     mixer: Arc<SoftMixer>,
     volume: f32,
+    quality: AudioQuality,
+}
+
+fn quality_to_librespot_bitrate(quality: AudioQuality) -> Bitrate {
+    match quality {
+        AudioQuality::Low => Bitrate::Bitrate96,
+        AudioQuality::Standard => Bitrate::Bitrate160,
+        AudioQuality::High => Bitrate::Bitrate320,
+    }
 }
 
 #[derive(Default)]
@@ -156,6 +167,7 @@ struct LibrespotState {
     session: Option<Session>,
     player: Option<Arc<Player>>,
     access_token: Option<String>,
+    configured_quality: Option<AudioQuality>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     connect_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -179,6 +191,7 @@ impl LibrespotBackend {
             sink_stop_flag: Arc::new(AtomicBool::new(false)),
             mixer,
             volume: 1.0,
+            quality: AudioQuality::Standard,
         }
     }
 
@@ -218,13 +231,15 @@ impl SpotifyBackend for LibrespotBackend {
             }
         };
 
+        let desired_quality = self.quality;
         // Cancel any in-flight connect task before starting a new one.
         if let Ok(mut st) = self.shared.lock() {
             if let Some(prev) = st.connect_task.take() {
                 prev.abort();
             }
-            // Fast path: reuse healthy existing session & player if token matches.
+            // Fast path: reuse healthy existing session & player if token & quality match.
             let can_reuse = st.access_token.as_deref() == Some(access_token.as_str())
+                && st.configured_quality == Some(desired_quality)
                 && st
                     .session
                     .as_ref()
@@ -270,7 +285,7 @@ impl SpotifyBackend for LibrespotBackend {
             }
 
             let player_cfg = PlayerConfig {
-                bitrate: Bitrate::Bitrate320,
+                bitrate: quality_to_librespot_bitrate(desired_quality),
                 position_update_interval: Some(Duration::from_millis(100)),
                 ..PlayerConfig::default()
             };
@@ -352,6 +367,7 @@ impl SpotifyBackend for LibrespotBackend {
                 st.session = Some(session);
                 st.player = Some(Arc::clone(&player));
                 st.access_token = Some(access_token);
+                st.configured_quality = Some(desired_quality);
                 st.event_task = Some(event_task);
             }
 
@@ -407,6 +423,10 @@ impl SpotifyBackend for LibrespotBackend {
         self.apply_mixer_volume(self.volume);
     }
 
+    fn set_quality(&mut self, quality: AudioQuality) {
+        self.quality = quality;
+    }
+
     fn disconnect(&mut self) {
         self.active_gen.fetch_add(1, Ordering::AcqRel);
         self.sink_stop_flag.store(true, Ordering::Release);
@@ -424,6 +444,7 @@ impl SpotifyBackend for LibrespotBackend {
                 session.shutdown();
             }
             st.access_token = None;
+            st.configured_quality = None;
         }
     }
 }

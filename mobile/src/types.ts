@@ -215,6 +215,8 @@ export type RepeatMode = 'off' | 'all' | 'one';
 
 export type ShuffleMode = 'off' | 'normal' | 'smart';
 
+export type AudioQuality = 'low' | 'standard' | 'high';
+
 export function trackArtistDisplay(track: Track): string {
   return track.artists.length > 0 ? track.artists.join(', ') : 'Unknown Artist';
 }

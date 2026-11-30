@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use lume_core::AudioQuality;
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
@@ -88,6 +89,7 @@ pub struct AppConfig {
     pub glassmorphism_mode: GlassmorphismMode,
     pub lyrics_visual_mode: LyricsVisualMode,
     pub reduced_motion: bool,
+    pub audio_quality: AudioQuality,
     pub prefer_youtube_fallback: bool,
     pub spotify_client_id: Option<String>,
     pub yt_dlp_path: Option<PathBuf>,
@@ -101,6 +103,7 @@ impl Default for AppConfig {
             glassmorphism_mode: GlassmorphismMode::WindowsAcrylic,
             lyrics_visual_mode: LyricsVisualMode::SpicySmooth,
             reduced_motion: false,
+            audio_quality: AudioQuality::Standard,
             prefer_youtube_fallback: false,
             spotify_client_id: None,
             yt_dlp_path: None,
@@ -188,5 +191,20 @@ mod tests {
 
         let loaded = AppConfig::load_or_default(&path).unwrap();
         assert_eq!(loaded.glassmorphism_mode, GlassmorphismMode::WindowsAcrylic);
+        assert_eq!(loaded.audio_quality, AudioQuality::Standard);
+    }
+
+    #[test]
+    fn app_config_persists_audio_quality_variants() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+
+        for quality in [AudioQuality::Low, AudioQuality::Standard, AudioQuality::High] {
+            let mut cfg = AppConfig::default();
+            cfg.audio_quality = quality;
+            cfg.save(&path).unwrap();
+            let reloaded = AppConfig::load_or_default(&path).unwrap();
+            assert_eq!(reloaded.audio_quality, quality);
+        }
     }
 }

@@ -306,6 +306,54 @@ impl ShuffleMode {
     }
 }
 
+/// Audio streaming quality / bandwidth preference shared across Desktop and Mobile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioQuality {
+    /// Data Saver: prefers ~48-64 kbps AAC on YouTube Music and 96 kbps on Spotify.
+    Low,
+    /// Balanced default: ~128-140 kbps AAC on YouTube Music and 160 kbps on Spotify.
+    #[default]
+    Standard,
+    /// Maximum quality: highest available bitrate on YouTube Music and 320 kbps on Spotify.
+    High,
+}
+
+impl AudioQuality {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Standard => "standard",
+            Self::High => "high",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "saver" | "data_saver" | "hemat" => Self::Low,
+            "high" | "max" | "tinggi" => Self::High,
+            _ => Self::Standard,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Data Saver (~64-96 kbps)",
+            Self::Standard => "Standard (~128-160 kbps)",
+            Self::High => "High (Max / 320 kbps)",
+        }
+    }
+
+    /// Optional bitrate ceiling (bps) for YouTube Music audio stream selection.
+    pub fn ytm_max_bitrate_bps(self) -> Option<u32> {
+        match self {
+            Self::Low => Some(72_000),
+            Self::Standard => Some(160_000),
+            Self::High => None,
+        }
+    }
+}
+
 /// Current state of the audio playback engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PlaybackStatus {
@@ -377,5 +425,17 @@ mod tests {
         }
         .is_editable());
         assert!(PlaylistOrigin::LocalCustom.is_editable());
+    }
+
+    #[test]
+    fn audio_quality_parses_defaults_and_caps_bitrates() {
+        assert_eq!(AudioQuality::default(), AudioQuality::Standard);
+        assert_eq!(AudioQuality::from_str_lossy("low"), AudioQuality::Low);
+        assert_eq!(AudioQuality::from_str_lossy("hemat"), AudioQuality::Low);
+        assert_eq!(AudioQuality::from_str_lossy("high"), AudioQuality::High);
+        assert_eq!(AudioQuality::from_str_lossy("unknown"), AudioQuality::Standard);
+        assert_eq!(AudioQuality::Low.ytm_max_bitrate_bps(), Some(72_000));
+        assert_eq!(AudioQuality::Standard.ytm_max_bitrate_bps(), Some(160_000));
+        assert_eq!(AudioQuality::High.ytm_max_bitrate_bps(), None);
     }
 }

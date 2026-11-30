@@ -39,6 +39,8 @@ export default function HomeScreen() {
     offlineEntries,
     isOfflineMode,
     manualOfflineMode,
+    connectionType,
+    wifiOnlyBackground,
     errorMessage,
     playTrack,
     downloadOffline,
@@ -97,8 +99,13 @@ export default function HomeScreen() {
         setCharts(chartTracks);
         void refreshLibraryState();
 
-        // Enrich missing 640x640 HD covers for Spotify Top 50 tracks in the background.
-        if (chartProvider === 'spotify' && chartTracks.length > 0) {
+        // Enrich missing 640x640 HD covers for Spotify Top 50 tracks in the background
+        // (skipped automatically on cellular when Wi-Fi Only background mode is enabled).
+        if (
+          chartProvider === 'spotify' &&
+          chartTracks.length > 0 &&
+          !(wifiOnlyBackground && connectionType === 'cellular')
+        ) {
           LumeCore.enrichSpotifyArtwork(chartTracks, 25)
             .then((map) => {
               if (Object.keys(map).length === 0) return;
@@ -115,7 +122,15 @@ export default function HomeScreen() {
         setRefreshing(false);
       }
     },
-    [chartProvider, charts.length, indonesia, isOfflineMode, refreshLibraryState]
+    [
+      chartProvider,
+      charts.length,
+      connectionType,
+      indonesia,
+      isOfflineMode,
+      refreshLibraryState,
+      wifiOnlyBackground,
+    ]
   );
 
   useFocusEffect(

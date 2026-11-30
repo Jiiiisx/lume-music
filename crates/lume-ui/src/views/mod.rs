@@ -19,7 +19,7 @@ use lume_providers::{
     ScanReport, SpotifyAccountTier, SpotifyCatalogSearchResult, SpotifyUserProfile,
     YtmCatalogSearchResult,
 };
-use lume_storage::{GlassmorphismMode, LyricsVisualMode, SpotifyTokenSet};
+use lume_storage::{AudioQuality, GlassmorphismMode, LyricsVisualMode, SpotifyTokenSet};
 pub use lume_storage::{PlaylistSort, PlaylistSortField, SortDirection};
 
 use crate::theme::AlbumPalette;
@@ -327,6 +327,8 @@ pub enum Message {
     SetGlassmorphismMode(GlassmorphismMode),
     SetLyricsVisualMode(LyricsVisualMode),
     SetReducedMotion(bool),
+    SetAudioQuality(AudioQuality),
+    ClearAudioCache,
     SetPreferYoutubeFallback(bool),
     SpotifyClientIdChanged(String),
     SaveSpotifyClientId,

@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use lume_core::{
-    AlbumDetail, AlbumSummary, ArtistProfile, ArtistSummary, CatalogSource, CoreError,
-    MusicProvider, PlaybackSourceUsed, Playlist, RemotePlaylistDetail, RemotePlaylistSummary,
-    ResolvedStream, Track, TrackSource,
+    AlbumDetail, AlbumSummary, ArtistProfile, ArtistSummary, AudioQuality, CatalogSource,
+    CoreError, MusicProvider, PlaybackSourceUsed, Playlist, RemotePlaylistDetail,
+    RemotePlaylistSummary, ResolvedStream, Track, TrackSource,
 };
 use rustypipe::client::{ClientType, RustyPipe};
 use rustypipe::model::{
@@ -37,6 +38,35 @@ const VISIONOS_CLIENT_VERSION: &str = "0.1";
 /// Format filter passed to `yt-dlp` so resolved streams decode cleanly in `symphonia`/`rodio`
 /// (preferring M4A/AAC over WebM/Opus).
 pub const YT_DLP_FORMAT_SELECTOR: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio";
+pub const YT_DLP_FORMAT_SELECTOR_LOW: &str =
+    "bestaudio[ext=m4a][abr<=80]/bestaudio[acodec^=mp4a][abr<=80]/worstaudio[ext=m4a]/bestaudio[ext=m4a]/bestaudio";
+pub const YT_DLP_FORMAT_SELECTOR_STANDARD: &str =
+    "bestaudio[ext=m4a][abr<=160]/bestaudio[acodec^=mp4a][abr<=160]/bestaudio[ext=m4a]/bestaudio";
+
+/// Returns a `yt-dlp` format selector matching the configured [`AudioQuality`].
+pub fn yt_dlp_format_selector_for_quality(quality: AudioQuality) -> &'static str {
+    match quality {
+        AudioQuality::Low => YT_DLP_FORMAT_SELECTOR_LOW,
+        AudioQuality::Standard => YT_DLP_FORMAT_SELECTOR_STANDARD,
+        AudioQuality::High => YT_DLP_FORMAT_SELECTOR,
+    }
+}
+
+fn quality_to_u8(q: AudioQuality) -> u8 {
+    match q {
+        AudioQuality::Low => 0,
+        AudioQuality::Standard => 1,
+        AudioQuality::High => 2,
+    }
+}
+
+fn quality_from_u8(v: u8) -> AudioQuality {
+    match v {
+        0 => AudioQuality::Low,
+        2 => AudioQuality::High,
+        _ => AudioQuality::Standard,
+    }
+}
 
 /// Normalized representation of an audio stream candidate used for deterministic stream selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,14 +104,73 @@ impl From<&AudioStream> for AudioStreamCandidate {
     }
 }
 
-/// Select the best `symphonia`-compatible audio stream from candidates.
-pub fn select_best_audio_stream(
+/// Select the best `symphonia`-compatible audio stream from candidates matching `quality`.
+pub fn select_best_audio_stream_for_quality(
     candidates: &[AudioStreamCandidate],
+    quality: AudioQuality,
 ) -> Result<&AudioStreamCandidate, CoreError> {
-    let best = candidates
+    let eligible: Vec<&AudioStreamCandidate> = candidates
         .iter()
         .filter(|c| !c.url.trim().is_empty() && !c.is_drm && !c.is_opus)
-        .max_by_key(|c| (c.is_m4a_aac, c.is_original_track, c.bitrate, c.size));
+        .collect();
+
+    if eligible.is_empty() {
+        return Err(CoreError::ProviderUnavailable(
+            "no symphonia-compatible (non-DRM, non-Opus) audio stream found".into(),
+        ));
+    }
+
+    let best = match quality {
+        AudioQuality::High => eligible
+            .into_iter()
+            .max_by_key(|c| (c.is_m4a_aac, c.is_original_track, c.bitrate, c.size)),
+        AudioQuality::Standard => {
+            let max_bps = quality.ytm_max_bitrate_bps().unwrap_or(160_000);
+            let within_cap: Vec<&AudioStreamCandidate> = eligible
+                .iter()
+                .copied()
+                .filter(|c| c.bitrate == 0 || c.bitrate <= max_bps)
+                .collect();
+            if !within_cap.is_empty() {
+                within_cap
+                    .into_iter()
+                    .max_by_key(|c| (c.is_m4a_aac, c.is_original_track, c.bitrate, c.size))
+            } else {
+                // Every available stream exceeds the cap: pick the smallest bitrate M4A/original.
+                eligible.into_iter().min_by_key(|c| {
+                    (
+                        !c.is_m4a_aac,
+                        !c.is_original_track,
+                        if c.bitrate == 0 { u32::MAX } else { c.bitrate },
+                        c.size,
+                    )
+                })
+            }
+        }
+        AudioQuality::Low => {
+            let max_bps = quality.ytm_max_bitrate_bps().unwrap_or(72_000);
+            let within_cap: Vec<&AudioStreamCandidate> = eligible
+                .iter()
+                .copied()
+                .filter(|c| c.bitrate > 0 && c.bitrate <= max_bps)
+                .collect();
+            if !within_cap.is_empty() {
+                within_cap
+                    .into_iter()
+                    .max_by_key(|c| (c.is_m4a_aac, c.is_original_track, c.bitrate))
+            } else {
+                // No <=72 kbps stream advertised: pick the lowest non-zero bitrate M4A/original.
+                eligible.into_iter().min_by_key(|c| {
+                    (
+                        !c.is_m4a_aac,
+                        !c.is_original_track,
+                        if c.bitrate == 0 { u32::MAX } else { c.bitrate },
+                        c.size,
+                    )
+                })
+            }
+        }
+    };
 
     best.ok_or_else(|| {
         CoreError::ProviderUnavailable(
@@ -90,8 +179,15 @@ pub fn select_best_audio_stream(
     })
 }
 
-/// Upgrade Google `lh3.googleusercontent.com` square cover thumbnails to crisp `w544-h544`.
-pub fn upgrade_ytm_cover_url(url: &str) -> String {
+/// Select the highest-bitrate `symphonia`-compatible audio stream from candidates.
+pub fn select_best_audio_stream(
+    candidates: &[AudioStreamCandidate],
+) -> Result<&AudioStreamCandidate, CoreError> {
+    select_best_audio_stream_for_quality(candidates, AudioQuality::High)
+}
+
+/// Rewrite Google `lh3.googleusercontent.com` square cover thumbnails to `w{px}-h{px}`.
+pub fn resize_ytm_cover_url(url: &str, px: u32) -> String {
     if !url.contains("googleusercontent.com") {
         return url.to_string();
     }
@@ -102,15 +198,20 @@ pub fn upgrade_ytm_cover_url(url: &str) -> String {
             let mut parts: Vec<String> = suffix.split('-').map(ToString::to_string).collect();
             for part in &mut parts {
                 if part.starts_with('w') && part[1..].chars().all(|c| c.is_ascii_digit()) {
-                    *part = "w544".to_string();
+                    *part = format!("w{px}");
                 } else if part.starts_with('h') && part[1..].chars().all(|c| c.is_ascii_digit()) {
-                    *part = "h544".to_string();
+                    *part = format!("h{px}");
                 }
             }
             return format!("{prefix}={}", parts.join("-"));
         }
     }
     url.to_string()
+}
+
+/// Upgrade Google `lh3.googleusercontent.com` square cover thumbnails to crisp `w544-h544`.
+pub fn upgrade_ytm_cover_url(url: &str) -> String {
+    resize_ytm_cover_url(url, 544)
 }
 
 /// Pick the best cover thumbnail URL from a RustyPipe thumbnail list.
@@ -605,6 +706,7 @@ pub struct YouTubeMusicProvider {
     http: reqwest::Client,
     yt_dlp_path: Option<PathBuf>,
     yt_dlp_resolved: Option<PathBuf>,
+    audio_quality: Arc<AtomicU8>,
     visitor_data: Arc<RwLock<Option<CachedVisitorData>>>,
     stream_cache: Arc<Mutex<HashMap<String, CachedStreamUrl>>>,
     search_cache: Arc<TtlCache<YtmCatalogSearchResult>>,
@@ -639,6 +741,7 @@ impl YouTubeMusicProvider {
             http,
             yt_dlp_path,
             yt_dlp_resolved,
+            audio_quality: Arc::new(AtomicU8::new(quality_to_u8(AudioQuality::Standard))),
             visitor_data: Arc::new(RwLock::new(None)),
             stream_cache: Arc::new(Mutex::new(HashMap::new())),
             search_cache: Arc::new(TtlCache::new(SEARCH_CACHE_TTL, SEARCH_CACHE_MAX_ENTRIES)),
@@ -648,6 +751,21 @@ impl YouTubeMusicProvider {
             charts_cache: Arc::new(TtlCache::new(CHARTS_CACHE_TTL, 4)),
             radio_cache: Arc::new(TtlCache::new(RADIO_CACHE_TTL, RADIO_CACHE_MAX_ENTRIES)),
         })
+    }
+
+    /// Updates the preferred audio bitrate tier, clearing cached stream URLs when changed.
+    pub fn set_audio_quality(&self, quality: AudioQuality) {
+        let next = quality_to_u8(quality);
+        let prev = self.audio_quality.swap(next, Ordering::AcqRel);
+        if prev != next {
+            if let Ok(mut cache) = self.stream_cache.lock() {
+                cache.clear();
+            }
+        }
+    }
+
+    pub fn audio_quality(&self) -> AudioQuality {
+        quality_from_u8(self.audio_quality.load(Ordering::Acquire))
     }
 
     /// Pre-warms YouTube `visitorData` in the background so the very first song click avoids
@@ -683,7 +801,7 @@ impl YouTubeMusicProvider {
         Some(ResolvedStream::YtDlpProcess {
             binary,
             watch_url: format!("https://music.youtube.com/watch?v={trimmed}"),
-            format_selector: YT_DLP_FORMAT_SELECTOR.to_string(),
+            format_selector: yt_dlp_format_selector_for_quality(self.audio_quality()).to_string(),
             source: PlaybackSourceUsed::YouTubeDirect,
         })
     }
@@ -816,8 +934,10 @@ impl YouTubeMusicProvider {
             .call_innertube_visionos(video_id, vd.as_deref())
             .await?;
 
+        let quality = self.audio_quality();
         match parse_innertube_audio_candidates(&json) {
-            Ok(candidates) => select_best_audio_stream(&candidates).map(|b| b.url.clone()),
+            Ok(candidates) => select_best_audio_stream_for_quality(&candidates, quality)
+                .map(|b| b.url.clone()),
             Err((true, _)) => {
                 // Retry once with a fresh visitorData token in case the cached token expired.
                 let fresh_vd = self.get_visitor_data(true).await;
@@ -826,7 +946,7 @@ impl YouTubeMusicProvider {
                     .await?;
                 let candidates = parse_innertube_audio_candidates(&retry_json)
                     .map_err(|(_, msg)| CoreError::ProviderUnavailable(msg))?;
-                select_best_audio_stream(&candidates).map(|b| b.url.clone())
+                select_best_audio_stream_for_quality(&candidates, quality).map(|b| b.url.clone())
             }
             Err((false, msg)) => Err(CoreError::ProviderUnavailable(msg)),
         }
@@ -895,7 +1015,7 @@ impl YouTubeMusicProvider {
                 .iter()
                 .map(AudioStreamCandidate::from)
                 .collect();
-            let best = match select_best_audio_stream(&candidates) {
+            let best = match select_best_audio_stream_for_quality(&candidates, self.audio_quality()) {
                 Ok(b) => b,
                 Err(e) => {
                     last_err = e;
@@ -933,10 +1053,11 @@ impl YouTubeMusicProvider {
         };
 
         let watch_url = format!("https://music.youtube.com/watch?v={video_id}");
+        let selector = yt_dlp_format_selector_for_quality(self.audio_quality());
         let mut cmd = tokio::process::Command::new(&binary);
         cmd.args([
             "-f",
-            YT_DLP_FORMAT_SELECTOR,
+            selector,
             "-g",
             "--no-playlist",
             "--no-warnings",
@@ -1026,7 +1147,8 @@ impl YouTubeMusicProvider {
                     Ok(ResolvedStream::YtDlpProcess {
                         binary,
                         watch_url: format!("https://music.youtube.com/watch?v={trimmed}"),
-                        format_selector: YT_DLP_FORMAT_SELECTOR.to_string(),
+                        format_selector: yt_dlp_format_selector_for_quality(self.audio_quality())
+                            .to_string(),
                         source: PlaybackSourceUsed::YouTubeDirect,
                     })
                 } else {
@@ -2041,5 +2163,83 @@ mod tests {
             Err(CoreError::Network(msg)) => assert!(msg.contains("offline"), "got: {msg}"),
             other => panic!("expected CoreError::Network, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn select_best_audio_stream_respects_audio_quality_tiers() {
+        let mk = |url: &str, bitrate: u32, is_m4a: bool, is_opus: bool| AudioStreamCandidate {
+            url: url.into(),
+            bitrate,
+            is_m4a_aac: is_m4a,
+            is_opus,
+            is_original_track: true,
+            is_drm: false,
+            size: u64::from(bitrate) * 20,
+        };
+        let candidates = vec![
+            mk("https://cdn/opus160", 160_000, false, true),
+            mk("https://cdn/aac48", 48_000, true, false),
+            mk("https://cdn/aac128", 128_000, true, false),
+            mk("https://cdn/aac256", 256_000, true, false),
+        ];
+
+        assert_eq!(
+            select_best_audio_stream_for_quality(&candidates, AudioQuality::Low)
+                .unwrap()
+                .url,
+            "https://cdn/aac48"
+        );
+        assert_eq!(
+            select_best_audio_stream_for_quality(&candidates, AudioQuality::Standard)
+                .unwrap()
+                .url,
+            "https://cdn/aac128"
+        );
+        assert_eq!(
+            select_best_audio_stream_for_quality(&candidates, AudioQuality::High)
+                .unwrap()
+                .url,
+            "https://cdn/aac256"
+        );
+
+        // When no <=72 kbps stream exists, Low falls back to lowest non-Opus M4A bitrate.
+        let high_only = vec![
+            mk("https://cdn/aac128", 128_000, true, false),
+            mk("https://cdn/aac256", 256_000, true, false),
+        ];
+        assert_eq!(
+            select_best_audio_stream_for_quality(&high_only, AudioQuality::Low)
+                .unwrap()
+                .url,
+            "https://cdn/aac128"
+        );
+    }
+
+    #[test]
+    fn compact_artwork_and_resize_helpers_downscale_google_and_spotify_urls() {
+        let g = "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj";
+        assert_eq!(
+            crate::compact_artwork_url(g, 180),
+            "https://lh3.googleusercontent.com/abc=w180-h180-l90-rj"
+        );
+        assert_eq!(
+            crate::compact_artwork_url(g, 96),
+            "https://lh3.googleusercontent.com/abc=w96-h96-l90-rj"
+        );
+
+        let sp_hd = "https://i.scdn.co/image/ab67616d0000b273deadbeef";
+        assert_eq!(
+            crate::compact_artwork_url(sp_hd, 180),
+            "https://i.scdn.co/image/ab67616d00001e02deadbeef"
+        );
+        assert_eq!(
+            crate::compact_artwork_url(sp_hd, 96),
+            "https://i.scdn.co/image/ab67616d00004851deadbeef"
+        );
+        assert_eq!(crate::compact_artwork_url(sp_hd, 512), sp_hd);
+        assert_eq!(
+            crate::compact_artwork_url("file:///tmp/cover.jpg", 96),
+            "file:///tmp/cover.jpg"
+        );
     }
 }

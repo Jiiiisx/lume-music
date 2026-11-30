@@ -16,7 +16,7 @@ pub use smart_shuffle::{
 };
 pub use spotify::{
     build_authorize_url, build_fallback_search_query, canonical_playlist_url, clean_track_title,
-    compute_pkce_s256, ensure_fresh_token, exchange_authorization_code,
+    compact_artwork_url, compute_pkce_s256, ensure_fresh_token, exchange_authorization_code,
     extract_spotify_playlist_id, fetch_spotify_album_embed, fetch_spotify_artist_embed,
     fetch_spotify_chart_tracks, fetch_spotify_track_oembed_cover, import_spotify_playlist_url,
     login_spotify_playback, login_spotify_web_api, needs_spotify_album_artwork,
@@ -32,6 +32,7 @@ pub use spotify::{
 };
 pub use ytm::{
     canonical_ytm_playlist_url, detect_yt_dlp_binary, map_track_item, parse_yt_dlp_stdout,
-    select_best_audio_stream, upgrade_ytm_cover_url, AudioStreamCandidate, YouTubeMusicProvider,
-    YtmCatalogSearchResult, YT_DLP_FORMAT_SELECTOR,
+    resize_ytm_cover_url, select_best_audio_stream, select_best_audio_stream_for_quality,
+    upgrade_ytm_cover_url, yt_dlp_format_selector_for_quality, AudioStreamCandidate,
+    YouTubeMusicProvider, YtmCatalogSearchResult, YT_DLP_FORMAT_SELECTOR,
 };

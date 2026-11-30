@@ -6,21 +6,24 @@ use std::time::{Duration, Instant};
 use iced::futures::SinkExt;
 use iced::widget::{container, image, mouse_area, operation, row, shader, stack};
 use iced::{window, Background, Color, Element, Length, Subscription, Task, Theme};
-use lume_audio::{AudioCommand, AudioEngineHandle, AudioEvent};
+use lume_audio::{
+    cached_audio_path_if_present, default_audio_cache_dir, AudioCommand, AudioEngineHandle,
+    AudioEvent,
+};
 use lume_core::{
     AlbumDetail, AlbumSummary, ArtistProfile, ArtistSummary, CatalogSource, LyricsData,
     MusicProvider, PlaybackSourceUsed, PlaybackStatus, Playlist, QueueActionResult, QueueEngine,
     RemotePlaylistDetail, RemotePlaylistSummary, ResolvedStream, ShuffleMode, Track, TrackSource,
 };
 use lume_providers::{
-    canonical_playlist_url, detect_yt_dlp_binary, ensure_fresh_token, fetch_spotify_album_embed,
-    fetch_spotify_artist_embed, fetch_spotify_chart_tracks, fetch_spotify_track_oembed_cover,
-    find_sidecar_lrc, find_sidecar_ttml, generate_smart_shuffle_recommendations,
-    import_spotify_playlist_url, login_spotify_playback, login_spotify_web_api,
-    needs_spotify_album_artwork, parse_exportify_csv, parse_lrc, parse_ttml, read_embedded_lyrics,
-    resolve_spotify_to_ytm_video_id, LocalProvider, LrclibClient, LyricsPlusClient,
-    SpotifyAccountTier, SpotifyApiError, SpotifyCatalogSearchResult, SpotifyUserProfile,
-    SpotifyWebClient, YouTubeMusicProvider, SPOTIFY_PLAYBACK_CLIENT_ID,
+    canonical_playlist_url, compact_artwork_url, detect_yt_dlp_binary, ensure_fresh_token,
+    fetch_spotify_album_embed, fetch_spotify_artist_embed, fetch_spotify_chart_tracks,
+    fetch_spotify_track_oembed_cover, find_sidecar_lrc, find_sidecar_ttml,
+    generate_smart_shuffle_recommendations, import_spotify_playlist_url, login_spotify_playback,
+    login_spotify_web_api, needs_spotify_album_artwork, parse_exportify_csv, parse_lrc, parse_ttml,
+    read_embedded_lyrics, resolve_spotify_to_ytm_video_id, LocalProvider, LrclibClient,
+    LyricsPlusClient, SpotifyAccountTier, SpotifyApiError, SpotifyCatalogSearchResult,
+    SpotifyUserProfile, SpotifyWebClient, YouTubeMusicProvider, SPOTIFY_PLAYBACK_CLIENT_ID,
 };
 use lume_storage::{
     AppConfig, ArtCache, Database, GlassmorphismMode, LyricsCacheLookup, SpotifyTokenBundle,
@@ -54,7 +57,15 @@ use crate::views::{
 /// Bounded in-memory Browse thumbnail cache (`800 × 96×96×4 ≈ 28.8 MiB` max RAM),
 /// large enough to hold 1,000+ songs across playlists without LRU eviction flicker.
 const MAX_IN_MEM_ART_HANDLES: usize = 800;
+/// Cap eager thumbnail preloading per view switch so opening a 500-song playlist doesn't burst
+/// hundreds of off-screen cover downloads upfront.
+const MAX_INITIAL_THUMB_PRELOAD: usize = 60;
+/// Cap automatic background Spotify oEmbed cover enrichment per view (clicked/played tracks are
+/// always enriched immediately regardless of index).
+const MAX_AUTO_OEMBED_ENRICH: usize = 60;
 const THUMBNAIL_SIZE_PX: u32 = 96;
+/// Remote CDN fetch dimension for browse/list thumbnails (~10-25 KB vs ~100-140 KB HD).
+const REMOTE_THUMB_FETCH_PX: u32 = 180;
 /// Max concurrent remote artwork HTTP downloads to stay polite on CDN rate limits.
 const MAX_CONCURRENT_ART_DOWNLOADS: usize = 6;
 /// Max concurrent Spotify oEmbed enrichment requests to stay below rate limits.
@@ -309,6 +320,8 @@ pub fn merge_search_results(cached: Vec<Track>, remote: Vec<Track>) -> Vec<Track
 }
 
 static ART_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static LYRICSPLUS_CLIENT: OnceLock<LyricsPlusClient> = OnceLock::new();
+static LRCLIB_CLIENT: OnceLock<LrclibClient> = OnceLock::new();
 
 fn shared_art_http_client() -> &'static reqwest::Client {
     ART_HTTP_CLIENT.get_or_init(|| {
@@ -318,6 +331,82 @@ fn shared_art_http_client() -> &'static reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+fn shared_lyricsplus_client() -> &'static LyricsPlusClient {
+    LYRICSPLUS_CLIENT.get_or_init(LyricsPlusClient::default_public)
+}
+
+fn shared_lrclib_client() -> &'static LrclibClient {
+    LRCLIB_CLIENT.get_or_init(|| LrclibClient::new(LRCLIB_BASE_URL.to_string()))
+}
+
+fn thumbnail_cache_key(key: &str) -> String {
+    format!("thumb:{key}")
+}
+
+/// Fetches a lightweight list thumbnail (checking full-res HD cache & thumb cache first, then
+/// requesting a compact `180px` / Spotify `300px` image instead of full 640×640 HD).
+async fn fetch_or_cache_thumbnail(art_cache: Arc<Mutex<ArtCache>>, key: String) -> Option<Vec<u8>> {
+    let thumb_key = thumbnail_cache_key(&key);
+    let cache_read = Arc::clone(&art_cache);
+    let key_hd = key.clone();
+    let key_thumb = thumb_key.clone();
+    let cached = tokio::task::spawn_blocking(move || {
+        cache_read.lock().ok().and_then(|mut c| {
+            c.get(&key_thumb)
+                .ok()
+                .flatten()
+                .or_else(|| c.get(&key_hd).ok().flatten())
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if cached.is_some() {
+        return cached;
+    }
+
+    if !is_remote_art_url(&key) {
+        return None;
+    }
+
+    let fetch_url = compact_artwork_url(&key, REMOTE_THUMB_FETCH_PX);
+    let mut fetched: Option<Vec<u8>> = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let Ok(resp) = shared_art_http_client().get(&fetch_url).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            if resp.status().as_u16() == 429 || resp.status().is_server_error() {
+                continue;
+            }
+            return None;
+        }
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_REMOTE_ART_BYTES {
+            return None;
+        }
+        fetched = Some(bytes.to_vec());
+        break;
+    }
+
+    let vec = fetched?;
+    let vec_for_cache = vec.clone();
+    let store_key = if fetch_url == key { key } else { thumb_key };
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(mut cache) = art_cache.lock() {
+            let _ = cache.put(&store_key, &vec_for_cache);
+        }
+    })
+    .await;
+    Some(vec)
 }
 
 async fn fetch_or_cache_art(art_cache: Arc<Mutex<ArtCache>>, key: String) -> Option<Vec<u8>> {
@@ -612,6 +701,7 @@ impl LumeApp {
             Ok((handle, rx)) => {
                 let _ = handle.send(AudioCommand::SetVolume(volume));
                 let _ = handle.send(AudioCommand::SetMute(muted));
+                let _ = handle.send(AudioCommand::SetAudioQuality(config.audio_quality));
                 let slot = AUDIO_RX_SLOT.get_or_init(|| Mutex::new(None));
                 *slot.lock().unwrap() = Some(rx);
                 Some(handle)
@@ -634,7 +724,10 @@ impl LumeApp {
             config.yt_dlp_path.clone(),
         )
         .ok()
-        .map(Arc::new);
+        .map(|provider| {
+            provider.set_audio_quality(config.audio_quality);
+            Arc::new(provider)
+        });
         let playlist_sorts: HashMap<String, PlaylistSort> = config
             .playlist_sorts
             .iter()
@@ -795,7 +888,7 @@ impl LumeApp {
                 .local_tracks
                 .iter()
                 .filter_map(|t| t.artwork_ref.clone())
-                .take(MAX_IN_MEM_ART_HANDLES)
+                .take(MAX_INITIAL_THUMB_PRELOAD)
                 .collect();
             startup_tasks.push(app.preload_thumbnails_task(keys));
         }
@@ -1534,6 +1627,9 @@ impl LumeApp {
                 self.player_menu_open = false;
                 if !matches!(track.source, TrackSource::Spotify { .. }) {
                     return Task::none();
+                }
+                if let Some(audio) = &self.audio {
+                    let _ = audio.send(AudioCommand::EvictAudioCache(track.uid.clone()));
                 }
                 let is_current = self
                     .queue
@@ -2815,6 +2911,26 @@ impl LumeApp {
                 }
                 let _ = self.config.save(&self.config_path);
             }
+            Message::SetAudioQuality(quality) => {
+                self.config.audio_quality = quality;
+                if let Some(audio) = &self.audio {
+                    let _ = audio.send(AudioCommand::SetAudioQuality(quality));
+                }
+                if let Some(ytm) = &self.ytm {
+                    ytm.set_audio_quality(quality);
+                }
+                let _ = self.config.save(&self.config_path);
+                self.status_toast = Some(format!(
+                    "Streaming quality set to {} (applies to next track).",
+                    quality.label()
+                ));
+            }
+            Message::ClearAudioCache => {
+                if let Some(audio) = &self.audio {
+                    let _ = audio.send(AudioCommand::ClearAudioCache);
+                }
+                self.status_toast = Some("Cleared cached audio streams.".to_string());
+            }
             Message::SetPreferYoutubeFallback(enabled) => {
                 self.config.prefer_youtube_fallback = enabled;
                 let _ = self.config.save(&self.config_path);
@@ -3910,7 +4026,7 @@ impl LumeApp {
             if let Some(key) = &t.artwork_ref {
                 if !self.art_handles.contains_key(key) && seen.insert(key.clone()) {
                     out.push(key.clone());
-                    if out.len() >= MAX_IN_MEM_ART_HANDLES {
+                    if out.len() >= MAX_INITIAL_THUMB_PRELOAD {
                         break;
                     }
                 }
@@ -4041,27 +4157,39 @@ impl LumeApp {
                 if let Ok(db) = self.db.lock() {
                     let _ = db.upsert_track(&track, None);
                 }
-                self.resolving_stream = true;
-                self.source_used = Some(PlaybackSourceUsed::YouTubeDirect);
-                self.status = PlaybackStatus::Buffering;
-                self.status_toast = None;
-                if let Some(audio) = &self.audio {
-                    let _ = audio.send(AudioCommand::Stop);
+                // Zero-network fast path: play from persistent LRU audio cache (incl. Repeat One).
+                if let Some(cached_path) = cached_audio_path_if_present(
+                    &default_audio_cache_dir(),
+                    &track.uid,
+                    self.config.audio_quality,
+                ) {
+                    self.resolving_stream = false;
+                    self.source_used = Some(PlaybackSourceUsed::YouTubeDirect);
+                    self.status_toast = None;
+                    if let Some(audio) = &self.audio {
+                        let _ = audio.send(AudioCommand::LoadLocal {
+                            path: cached_path,
+                            track_uid: track.uid.clone(),
+                            duration_ms: track.duration_ms,
+                        });
+                    }
+                } else {
+                    self.resolving_stream = true;
+                    self.source_used = Some(PlaybackSourceUsed::YouTubeDirect);
+                    self.status = PlaybackStatus::Buffering;
+                    self.status_toast = None;
+                    if let Some(audio) = &self.audio {
+                        let _ = audio.send(AudioCommand::Stop);
+                    }
+                    self.smtc.set_playback(PlaybackStatus::Buffering, 0);
+                    tasks.push(self.resolve_ytm_stream_task(req_id, track.clone()));
                 }
-                self.smtc.set_playback(PlaybackStatus::Buffering, 0);
-                tasks.push(self.resolve_ytm_stream_task(req_id, track.clone()));
             }
             TrackSource::Spotify { .. } => {
                 if let Ok(db) = self.db.lock() {
                     let _ = db.upsert_track(&track, None);
                 }
-                self.resolving_stream = true;
-                self.status = PlaybackStatus::Buffering;
                 self.status_toast = None;
-                if let Some(audio) = &self.audio {
-                    let _ = audio.send(AudioCommand::Stop);
-                }
-                self.smtc.set_playback(PlaybackStatus::Buffering, 0);
 
                 if should_attempt_spotify_native(
                     self.config.prefer_youtube_fallback,
@@ -4069,9 +4197,35 @@ impl LumeApp {
                     self.spotify_account_tier(),
                     self.spotify_lapsed,
                 ) {
+                    self.resolving_stream = true;
+                    self.status = PlaybackStatus::Buffering;
+                    if let Some(audio) = &self.audio {
+                        let _ = audio.send(AudioCommand::Stop);
+                    }
+                    self.smtc.set_playback(PlaybackStatus::Buffering, 0);
                     self.source_used = Some(PlaybackSourceUsed::SpotifyNative);
                     tasks.push(self.prepare_spotify_playback_token_task(req_id, track.clone()));
+                } else if let Some(cached_path) = cached_audio_path_if_present(
+                    &default_audio_cache_dir(),
+                    &track.uid,
+                    self.config.audio_quality,
+                ) {
+                    self.resolving_stream = false;
+                    self.source_used = Some(PlaybackSourceUsed::YouTubeFallback);
+                    if let Some(audio) = &self.audio {
+                        let _ = audio.send(AudioCommand::LoadLocal {
+                            path: cached_path,
+                            track_uid: track.uid.clone(),
+                            duration_ms: track.duration_ms,
+                        });
+                    }
                 } else {
+                    self.resolving_stream = true;
+                    self.status = PlaybackStatus::Buffering;
+                    if let Some(audio) = &self.audio {
+                        let _ = audio.send(AudioCommand::Stop);
+                    }
+                    self.smtc.set_playback(PlaybackStatus::Buffering, 0);
                     self.source_used = Some(PlaybackSourceUsed::YouTubeFallback);
                     tasks.push(self.resolve_spotify_fallback_stream_task(
                         req_id,
@@ -4192,7 +4346,7 @@ impl LumeApp {
                         let sem = Arc::clone(&sem);
                         set.spawn(async move {
                             let _permit = sem.acquire_owned().await.ok()?;
-                            let bytes = fetch_or_cache_art(cache, key.clone()).await?;
+                            let bytes = fetch_or_cache_thumbnail(cache, key.clone()).await?;
                             drop(_permit);
                             let (w, h, rgba) = tokio::task::spawn_blocking(move || {
                                 decode_thumbnail_rgba_96(&bytes)
@@ -4226,7 +4380,7 @@ impl LumeApp {
         let batch_size = if first_visible_missing { 12 } else { 32 };
 
         let mut batch: Vec<(String, String)> = Vec::new();
-        for t in tracks {
+        for t in tracks.iter().take(MAX_AUTO_OEMBED_ENRICH) {
             if !needs_spotify_album_artwork(t) {
                 continue;
             }
@@ -4296,7 +4450,10 @@ impl LumeApp {
             YouTubeMusicProvider::default_cache_dir(),
             self.config.yt_dlp_path.clone(),
         )
-        .map(Arc::new)
+        .map(|provider| {
+            provider.set_audio_quality(self.config.audio_quality);
+            Arc::new(provider)
+        })
         .map_err(|e| e.to_string())
     }
 
@@ -4306,10 +4463,23 @@ impl LumeApp {
             self.config.yt_dlp_path.clone(),
         )
         .ok()
-        .map(Arc::new);
+        .map(|provider| {
+            provider.set_audio_quality(self.config.audio_quality);
+            Arc::new(provider)
+        });
     }
 
     fn spawn_prefetch_next_track_task(&self, next_track: Track) -> Task<Message> {
+        // Already cached on disk for the active quality tier -> zero network needed!
+        if cached_audio_path_if_present(
+            &default_audio_cache_dir(),
+            &next_track.uid,
+            self.config.audio_quality,
+        )
+        .is_some()
+        {
+            return Task::none();
+        }
         let Ok(ytm) = self.get_ytm_provider() else {
             return Task::none();
         };
@@ -5244,7 +5414,7 @@ impl LumeApp {
                 .await
                 .map_err(|e| e.to_string())??;
 
-                let lyricsplus = LyricsPlusClient::default_public();
+                let lyricsplus = shared_lyricsplus_client();
 
                 let fetched: Option<LyricsData> = match pre {
                     PreFetch::Resolved(resolved) => return Ok(resolved),
@@ -5278,7 +5448,7 @@ impl LumeApp {
                         }
 
                         if resolved.is_none() {
-                            let client = LrclibClient::new(LRCLIB_BASE_URL.to_string());
+                            let client = shared_lrclib_client();
                             match client.fetch(&track).await {
                                 Ok(Some(mut lrc_data)) => {
                                     if lrc_data.provider == "lrclib" {
@@ -5684,5 +5854,50 @@ mod tests {
             "1"
         );
         assert_eq!(pick_best_artist_match("unrelated", &list).unwrap().id, "1");
+    }
+
+    #[tokio::test]
+    async fn fetch_or_cache_thumbnail_caches_bytes_and_reuses_hd_cache_without_network() {
+        let dir = std::env::temp_dir().join(format!(
+            "lume_thumb_cache_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let art_cache = Arc::new(Mutex::new(ArtCache::new(
+            dir.clone(),
+            10 * 1024 * 1024,
+            16,
+        )));
+
+        // Pre-populate HD key in ArtCache: thumbnail lookup must reuse it with 0 network calls.
+        let hd_key = "https://invalid.local/hd-cover.jpg".to_string();
+        art_cache
+            .lock()
+            .unwrap()
+            .put(&hd_key, b"cached-hd-bytes")
+            .unwrap();
+        let got = fetch_or_cache_thumbnail(Arc::clone(&art_cache), hd_key.clone())
+            .await
+            .unwrap();
+        assert_eq!(got, b"cached-hd-bytes");
+
+        // Pre-populate thumb key directly: lookup returns thumb bytes with 0 network calls.
+        let remote_key = "https://i.scdn.co/image/ab67616d0000b273abcdef".to_string();
+        let t_key = thumbnail_cache_key(&remote_key);
+        art_cache
+            .lock()
+            .unwrap()
+            .put(&t_key, b"compact-thumb-bytes")
+            .unwrap();
+        let got_thumb = fetch_or_cache_thumbnail(Arc::clone(&art_cache), remote_key)
+            .await
+            .unwrap();
+        assert_eq!(got_thumb, b"compact-thumb-bytes");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

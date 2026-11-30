@@ -40,7 +40,7 @@ impl ArtCache {
     }
 
     pub fn default_disk_budget() -> u64 {
-        100 * 1024 * 1024
+        150 * 1024 * 1024
     }
 
     pub fn default_mem_entries() -> usize {

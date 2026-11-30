@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use lume_core::PlaybackStatus;
+use lume_core::{AudioQuality, PlaybackStatus};
 
 /// Commands sent from UI/app state to the dedicated audio worker thread.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +30,9 @@ pub enum AudioCommand {
         duration_ms: u64,
         access_token: String,
     },
+    SetAudioQuality(AudioQuality),
+    EvictAudioCache(String),
+    ClearAudioCache,
     DisconnectSpotify,
     Pause,
     Resume,
