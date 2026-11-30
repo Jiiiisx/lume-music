@@ -4,6 +4,7 @@ use lume_core::{CoreError, LyricsData, LyricsLine, LyricsWord, Track};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
+use crate::lyrics::{lyrics_metadata_matches, ttml::parse_ttml_time_ms};
 use crate::spotify::clean_track_title;
 
 pub const DEFAULT_LYRICSPLUS_BASES: &[&str] = &[
@@ -27,6 +28,30 @@ struct LyricsPlusResponse {
 struct LyricsPlusMetadata {
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(rename = "totalDuration", default)]
+    total_duration: Option<serde_json::Value>,
+}
+
+fn parse_metadata_duration_ms(val: Option<&serde_json::Value>) -> Option<u64> {
+    match val? {
+        serde_json::Value::String(s) => parse_ttml_time_ms(s),
+        serde_json::Value::Number(n) => {
+            let f = n.as_f64()?;
+            if f <= 0.0 {
+                return None;
+            }
+            if f >= 10_000.0 {
+                Some(f.round() as u64)
+            } else {
+                Some((f * 1000.0).round() as u64)
+            }
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,6 +116,8 @@ fn normalize_provider_name(source: Option<&str>) -> String {
         "spotify".to_string()
     } else if raw.contains("netease") {
         "netease".to_string()
+    } else if raw == "lrc.red" {
+        "lrc.red_v2".to_string()
     } else if raw.is_empty() {
         "lyricsplus".to_string()
     } else {
@@ -180,11 +207,32 @@ pub fn join_syllable_words_text(words: &[LyricsWord]) -> String {
 
 /// Parse a LyricsPlus `/v2/lyrics/get` JSON payload into Lume's unified `LyricsData`.
 pub fn parse_lyricsplus_json(raw_json: &str) -> Result<Option<LyricsData>, CoreError> {
+    parse_lyricsplus_json_for_track(raw_json, None)
+}
+
+/// Parse a LyricsPlus `/v2/lyrics/get` JSON payload and optionally validate its returned
+/// metadata (`title`, `artist`, `totalDuration`, and lyric end timestamps) against `track`.
+pub fn parse_lyricsplus_json_for_track(
+    raw_json: &str,
+    track: Option<&Track>,
+) -> Result<Option<LyricsData>, CoreError> {
     let resp: LyricsPlusResponse = serde_json::from_str(raw_json)
         .map_err(|e| CoreError::Network(format!("LyricsPlus JSON parse error: {e}")))?;
 
     if resp.lyrics.is_empty() {
         return Ok(None);
+    }
+
+    if let Some(target_track) = track {
+        let cand_dur_ms = parse_metadata_duration_ms(resp.metadata.total_duration.as_ref());
+        if !lyrics_metadata_matches(
+            target_track,
+            resp.metadata.title.as_deref(),
+            resp.metadata.artist.as_deref(),
+            cand_dur_ms,
+        ) {
+            return Ok(None);
+        }
     }
 
     let provider = normalize_provider_name(resp.metadata.source.as_deref());
@@ -301,6 +349,16 @@ pub fn parse_lyricsplus_json(raw_json: &str) -> Result<Option<LyricsData>, CoreE
 
     synced.sort_by_key(|l| (l.time_ms, l.is_background));
 
+    if let Some(target_track) = track {
+        if target_track.duration_ms > 0 {
+            if let Some(last_end_ms) = synced.last().map(|l| l.end_ms.unwrap_or(l.time_ms)) {
+                if last_end_ms > target_track.duration_ms.saturating_add(15_000) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
     Ok(Some(LyricsData {
         synced,
         plain: (!plain_lines.is_empty()).then(|| plain_lines.join("\n")),
@@ -346,6 +404,7 @@ impl LyricsPlusClient {
     async fn query_v2(
         &self,
         base: &str,
+        track: &Track,
         title: &str,
         artist: &str,
         album: Option<&str>,
@@ -386,14 +445,14 @@ impl LyricsPlusClient {
             .text()
             .await
             .map_err(|e| CoreError::Network(e.to_string()))?;
-        parse_lyricsplus_json(&body)
+        parse_lyricsplus_json_for_track(&body, Some(track))
     }
 
     async fn search_songlist(
         &self,
         base: &str,
         query: &str,
-        target_duration_ms: u64,
+        track: &Track,
     ) -> Option<SonglistCandidate> {
         let url = format!("{base}/v1/songlist/search");
         let resp = self
@@ -410,23 +469,28 @@ impl LyricsPlusClient {
         if parsed.results.is_empty() {
             return None;
         }
+        let target_duration_ms = track.duration_ms;
+        let matching = parsed.results.into_iter().filter(|c| {
+            let cand_dur = (c.duration_ms > 0).then_some(c.duration_ms);
+            lyrics_metadata_matches(
+                track,
+                (!c.title.trim().is_empty()).then_some(c.title.as_str()),
+                (!c.artist.trim().is_empty()).then_some(c.artist.as_str()),
+                cand_dur,
+            ) && (target_duration_ms == 0
+                || c.duration_ms == 0
+                || c.duration_ms.abs_diff(target_duration_ms) <= 8_000)
+        });
         if target_duration_ms == 0 {
-            return parsed.results.into_iter().next();
+            return matching.into_iter().next();
         }
-        parsed
-            .results
-            .into_iter()
-            .filter(|c| {
-                c.duration_ms == 0
-                    || (c.duration_ms as i64 - target_duration_ms as i64).abs() <= 8_000
-            })
-            .min_by_key(|c| {
-                if c.duration_ms == 0 {
-                    5_000
-                } else {
-                    (c.duration_ms as i64 - target_duration_ms as i64).unsigned_abs()
-                }
-            })
+        matching.min_by_key(|c| {
+            if c.duration_ms == 0 {
+                5_000
+            } else {
+                c.duration_ms.abs_diff(target_duration_ms)
+            }
+        })
     }
 
     /// Fetch syllable-synced lyrics for a track across configured LyricsPlus mirrors.
@@ -452,6 +516,7 @@ impl LyricsPlusClient {
             match self
                 .query_v2(
                     base,
+                    track,
                     &track.title,
                     primary_artist,
                     track.album.as_deref(),
@@ -481,7 +546,7 @@ impl LyricsPlusClient {
             {
                 attempt1_had_album = false;
                 match self
-                    .query_v2(base, &cleaned_title, primary_artist, None, duration_s)
+                    .query_v2(base, track, &cleaned_title, primary_artist, None, duration_s)
                     .await
                 {
                     Ok(Some(data)) if data.has_native_syllables() => return Ok(Some(data)),
@@ -496,16 +561,13 @@ impl LyricsPlusClient {
             // Attempt 3: catalog fuzzy search (`/v1/songlist/search`) to resolve punctuation/edition
             // mismatches and locate a syllable-synced release when earlier attempts were missing or line-only.
             let search_q = format!("{cleaned_title} {primary_artist}");
-            if let Some(cand) = self
-                .search_songlist(base, &search_q, track.duration_ms)
-                .await
-            {
+            if let Some(cand) = self.search_songlist(base, &search_q, track).await {
                 let cand_dur = (cand.duration_ms > 0)
                     .then_some((cand.duration_ms as f64 / 1000.0).round() as u64)
                     .or(duration_s);
                 let cand_album = (!cand.album.trim().is_empty()).then_some(cand.album.as_str());
                 match self
-                    .query_v2(base, &cand.title, &cand.artist, cand_album, cand_dur)
+                    .query_v2(base, track, &cand.title, &cand.artist, cand_album, cand_dur)
                     .await
                 {
                     Ok(Some(data)) if data.has_native_syllables() => return Ok(Some(data)),
@@ -677,6 +739,133 @@ mod tests {
             "must upgrade from line-only album response to album-less native syllables"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn rejects_wrong_song_album_collision_like_astrid_terpukau_saranghapnida() {
+        use lume_core::TrackSource;
+
+        let track = Track {
+            uid: "spotify:terpukau".into(),
+            source: TrackSource::Spotify {
+                id: "terpukau".into(),
+            },
+            title: "Terpukau".into(),
+            artists: vec!["Astrid".into()],
+            album: Some("Terpukau".into()),
+            duration_ms: 252_000,
+            artwork_ref: None,
+            is_liked: false,
+        };
+
+        let wrong_json = r#"{
+            "type": "Line",
+            "metadata": {
+                "source": "lrc.red",
+                "title": "Saranghapnida (Indonesian Version)",
+                "artist": "Astrid, Tim",
+                "album": "Terpukau",
+                "totalDuration": "4:09.320"
+            },
+            "lyrics": [
+                {"time": 22905, "duration": 4086, "text": "그댈 사랑합니다"},
+                {"time": 36359, "duration": 4856, "text": "나빠요 참 그대란 사람"}
+            ]
+        }"#;
+
+        let parsed = parse_lyricsplus_json_for_track(wrong_json, Some(&track)).unwrap();
+        assert!(
+            parsed.is_none(),
+            "must reject wrong song matched via album name collision"
+        );
+    }
+
+    #[test]
+    fn accepts_transliterated_artist_when_title_and_duration_match() {
+        use lume_core::TrackSource;
+
+        let track = Track {
+            uid: "spotify:hhdj".into(),
+            source: TrackSource::Spotify { id: "hhdj".into() },
+            title: "Hati-Hati di Jalan".into(),
+            artists: vec!["Tulus".into()],
+            album: Some("Manusia".into()),
+            duration_ms: 242_000,
+            artwork_ref: None,
+            is_liked: false,
+        };
+
+        let json = r#"{
+            "type": "Word",
+            "metadata": {
+                "source": "lrc.red",
+                "title": "Hati-Hati di Jalan",
+                "artist": "トゥルス",
+                "totalDuration": "4:02.000"
+            },
+            "lyrics": [
+                {
+                    "time": 12000,
+                    "duration": 3000,
+                    "text": "Perjalanan membawamu",
+                    "syllabus": [
+                        {"time": 12000, "duration": 1500, "text": "Perjalanan "},
+                        {"time": 13500, "duration": 1500, "text": "membawamu"}
+                    ]
+                }
+            ]
+        }"#;
+
+        let parsed = parse_lyricsplus_json_for_track(json, Some(&track))
+            .unwrap()
+            .expect("matching title with localized Japanese artist name should be accepted");
+        assert_eq!(parsed.provider, "lrc.red_v2");
+        assert!(parsed.has_native_syllables());
+    }
+
+    #[test]
+    fn rejects_wrong_artist_wrong_version_and_large_duration_mismatch() {
+        use lume_core::TrackSource;
+
+        let track = Track {
+            uid: "spotify:dyn".into(),
+            source: TrackSource::Spotify { id: "dyn".into() },
+            title: "Dynamite".into(),
+            artists: vec!["BTS".into()],
+            album: Some("BE".into()),
+            duration_ms: 199_000,
+            artwork_ref: None,
+            is_liked: false,
+        };
+
+        let wrong_artist = r#"{
+            "type": "Line",
+            "metadata": {"source": "Apple", "title": "Dynamite", "artist": "Taio Cruz", "totalDuration": "3:22.000"},
+            "lyrics": [{"time": 5000, "duration": 3000, "text": "I came to dance"}]
+        }"#;
+        assert!(parse_lyricsplus_json_for_track(wrong_artist, Some(&track))
+            .unwrap()
+            .is_none());
+
+        let live_version = r#"{
+            "type": "Line",
+            "metadata": {"source": "Apple", "title": "Dynamite (Live)", "artist": "BTS", "totalDuration": "3:20.000"},
+            "lyrics": [{"time": 5000, "duration": 3000, "text": "Cos ah ah"}]
+        }"#;
+        assert!(parse_lyricsplus_json_for_track(live_version, Some(&track))
+            .unwrap()
+            .is_none());
+
+        let duration_mismatch = r#"{
+            "type": "Line",
+            "metadata": {"source": "Apple", "title": "Dynamite", "artist": "BTS", "totalDuration": "4:10.000"},
+            "lyrics": [{"time": 5000, "duration": 3000, "text": "Cos ah ah"}]
+        }"#;
+        assert!(
+            parse_lyricsplus_json_for_track(duration_mismatch, Some(&track))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

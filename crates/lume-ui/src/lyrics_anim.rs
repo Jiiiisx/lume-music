@@ -776,6 +776,21 @@ impl LyricsSpringState {
         self.has_visual_idx = false;
     }
 
+    /// Immediately aligns both scroll position and active visual highlight to `item_idx`,
+    /// used when entering or reloading the Lyrics view mid-song (including while paused).
+    pub fn snap_to_item(&mut self, y: f32, item_idx: Option<usize>) {
+        self.scroll.snap_to(y.max(0.0));
+        self.active_scale.snap_to(1.0);
+        self.last_active_idx = item_idx;
+        if let Some(idx) = item_idx {
+            self.visual_idx.snap_to(idx as f32);
+            self.has_visual_idx = true;
+        } else {
+            self.visual_idx.snap_to(0.0);
+            self.has_visual_idx = false;
+        }
+    }
+
     pub fn scroll_y(&self) -> f32 {
         self.scroll.position()
     }
@@ -1432,6 +1447,23 @@ mod tests {
             spring.update(1.0 / 60.0, 240.0);
         }
         assert!((spring.scroll_y() - 240.0).abs() < 0.5);
+        assert!(spring.is_settled());
+    }
+
+    #[test]
+    fn snap_to_item_immediately_syncs_scroll_and_visual_index_for_mid_song_open() {
+        let mut spring = LyricsSpringState::new();
+        spring.notify_active_item(Some(2));
+        spring.update(1.0 / 60.0, 120.0);
+
+        spring.snap_to_item(1_640.0, Some(18));
+        assert!((spring.scroll_y() - 1_640.0).abs() < 0.01);
+        assert_eq!(spring.visual_active_idx(), Some(18.0));
+        assert!(spring.is_settled());
+
+        spring.snap_to_item(0.0, None);
+        assert_eq!(spring.scroll_y(), 0.0);
+        assert_eq!(spring.visual_active_idx(), None);
         assert!(spring.is_settled());
     }
 

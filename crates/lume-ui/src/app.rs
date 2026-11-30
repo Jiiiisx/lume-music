@@ -19,7 +19,8 @@ use lume_providers::{
     canonical_playlist_url, compact_artwork_url, detect_yt_dlp_binary, ensure_fresh_token,
     fetch_spotify_album_embed, fetch_spotify_artist_embed, fetch_spotify_chart_tracks,
     fetch_spotify_track_oembed_cover, find_sidecar_lrc, find_sidecar_ttml,
-    generate_smart_shuffle_recommendations, import_spotify_playlist_url, login_spotify_playback,
+    generate_smart_shuffle_recommendations, import_spotify_playlist_url,
+    is_unvalidated_legacy_lrc_red, login_spotify_playback,
     login_spotify_web_api, needs_spotify_album_artwork, parse_exportify_csv, parse_lrc, parse_ttml,
     read_embedded_lyrics, resolve_spotify_to_ytm_video_id, LocalProvider, LrclibClient,
     LyricsPlusClient, SpotifyAccountTier, SpotifyApiError, SpotifyCatalogSearchResult,
@@ -1343,9 +1344,14 @@ impl LumeApp {
                     ));
                 }
                 if mode == ViewMode::NowPlayingLyrics {
-                    if let Some(track) = self.queue.current().cloned() {
+                    if let Some(mut track) = self.queue.current().cloned() {
                         if self.current_lyrics_uid.as_deref() != Some(track.uid.as_str()) {
+                            if track.duration_ms == 0 && self.duration_ms > 0 {
+                                track.duration_ms = self.duration_ms;
+                            }
                             tasks.push(self.fetch_lyrics_task(track, false));
+                        } else {
+                            tasks.push(self.sync_lyrics_viewport_now());
                         }
                     }
                 }
@@ -1369,6 +1375,8 @@ impl LumeApp {
                         self.preload_thumbnails_task(keys),
                         self.spawn_spotify_artwork_enrichment_task(&snapshot),
                     ]);
+                } else if self.view_mode == ViewMode::NowPlayingLyrics {
+                    return self.sync_lyrics_viewport_now();
                 }
             }
             Message::OpenNewPlaylistModal => {
@@ -2571,6 +2579,11 @@ impl LumeApp {
                     let _ = audio.send(AudioCommand::Seek(pos_ms));
                 }
                 self.smtc.set_playback(self.status, pos_ms);
+                if self.view_mode == ViewMode::NowPlayingLyrics
+                    && (self.status != PlaybackStatus::Playing || self.config.reduced_motion)
+                {
+                    return self.sync_lyrics_viewport_now();
+                }
             }
             Message::SetVolume(vol) => {
                 self.volume = vol.clamp(0.0, 1.0);
@@ -2624,7 +2637,10 @@ impl LumeApp {
                 self.persist_session();
             }
             Message::RetryLyrics => {
-                if let Some(track) = self.queue.current().cloned() {
+                if let Some(mut track) = self.queue.current().cloned() {
+                    if track.duration_ms == 0 && self.duration_ms > 0 {
+                        track.duration_ms = self.duration_ms;
+                    }
                     return self.fetch_lyrics_task(track, true);
                 }
             }
@@ -2640,6 +2656,9 @@ impl LumeApp {
                             self.current_lyrics = data;
                             self.current_lyrics_uid = Some(track_uid);
                             self.last_scrolled_line = None;
+                            if self.view_mode == ViewMode::NowPlayingLyrics {
+                                return self.sync_lyrics_viewport_now();
+                            }
                         }
                         Err(err) => {
                             self.current_lyrics = None;
@@ -3267,6 +3286,7 @@ impl LumeApp {
                     }
                     if st == PlaybackStatus::Playing {
                         self.active_http_fallback = None;
+                        self.last_audio_pos_at = Instant::now();
                     }
                     self.status = st;
                     self.smtc.set_playback(st, self.position_ms);
@@ -5338,6 +5358,45 @@ impl LumeApp {
         )
     }
 
+    /// Immediately snaps both the lyrics scroll spring and visual active index to the current
+    /// playback position and emits an immediate `scroll_to` so opening the lyrics view mid-song
+    /// (whether playing, paused, or with reduced motion) highlights and centers the exact line.
+    fn sync_lyrics_viewport_now(&mut self) -> Task<Message> {
+        if self.view_mode != ViewMode::NowPlayingLyrics || self.queue_open {
+            return Task::none();
+        }
+        let Some(lyrics) = &self.current_lyrics else {
+            return Task::none();
+        };
+        if lyrics.synced.is_empty() {
+            return Task::none();
+        }
+        let timeline = &self.cached_lyrics_timeline;
+        let idx = active_display_index(timeline, self.position_ms);
+        let target_y = idx
+            .map(|i| {
+                target_scroll_y_for_item(
+                    timeline,
+                    &lyrics.synced,
+                    i,
+                    self.config.lyrics_visual_mode,
+                    self.window_width,
+                    self.window_height,
+                )
+            })
+            .unwrap_or(0.0)
+            .max(0.0);
+        self.lyrics_spring.snap_to_item(target_y, idx);
+        self.last_scrolled_line = idx;
+        operation::scroll_to(
+            lyrics_scroll_id(),
+            operation::AbsoluteOffset {
+                x: None,
+                y: Some(target_y),
+            },
+        )
+    }
+
     fn fetch_lyrics_task(&mut self, track: Track, force_refresh: bool) -> Task<Message> {
         self.lyrics_loading = true;
         let db_path = self.db_path.clone();
@@ -5366,6 +5425,12 @@ impl LumeApp {
                             .map_err(|e| e.to_string())?
                         {
                             LyricsCacheLookup::Hit(data) => {
+                                // Auto-revalidate legacy line-only `lrc.red` entries saved before
+                                // metadata validation (prevents stale wrong-song album collisions
+                                // like Astrid - Terpukau matching Saranghapnida).
+                                if is_unvalidated_legacy_lrc_red(&data) {
+                                    return Ok(PreFetch::FetchRemote);
+                                }
                                 // Auto-upgrade legacy line-only LRCLIB cache entries once to
                                 // syllable-synced LyricsPlus (Apple Music / Musixmatch).
                                 if !data.has_native_syllables()

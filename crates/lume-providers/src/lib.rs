@@ -8,8 +8,8 @@ pub use local::{
     find_sidecar_lrc, find_sidecar_ttml, read_embedded_lyrics, LocalProvider, ScanReport,
 };
 pub use lyrics::{
-    join_syllable_words_text, parse_lrc, parse_lyricsplus_json, parse_ttml, ChainedLyricsProvider,
-    LrclibClient, LyricsPlusClient, DEFAULT_LYRICSPLUS_BASES,
+    is_unvalidated_legacy_lrc_red, join_syllable_words_text, parse_lrc, parse_lyricsplus_json,
+    parse_ttml, ChainedLyricsProvider, LrclibClient, LyricsPlusClient, DEFAULT_LYRICSPLUS_BASES,
 };
 pub use smart_shuffle::{
     blend_and_filter_recommendations, generate_smart_shuffle_recommendations,

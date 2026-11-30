@@ -142,6 +142,7 @@ pub fn view_now_playing_lyrics<'a>(props: LyricsViewProps<'a>) -> Element<'a, Me
             "sidecar_ttml" => "TTML",
             "sidecar_lrc" => "Local .lrc",
             "embedded" => "Embedded",
+            "lrc.red" | "lrc.red_v2" => "lrc.red",
             "lrclib" | "lrclib_checked" | "lrclib_v2" => "LRCLIB",
             other => other,
         };

@@ -36,6 +36,7 @@ pub struct RodioAudioBackend {
     _sink_handle: rodio::MixerDeviceSink,
     player: Option<rodio::Player>,
     stream_meta: Option<ActiveStreamSeekMeta>,
+    position_offset_ms: u64,
     volume: f32,
 }
 
@@ -48,6 +49,7 @@ impl RodioAudioBackend {
             _sink_handle: sink_handle,
             player: None,
             stream_meta: None,
+            position_offset_ms: 0,
             volume: 1.0,
         })
     }
@@ -56,6 +58,7 @@ impl RodioAudioBackend {
 impl AudioBackend for RodioAudioBackend {
     fn load_local(&mut self, path: &Path) -> Result<Option<u64>, String> {
         self.stream_meta = None;
+        self.position_offset_ms = 0;
         let file = std::fs::File::open(path)
             .map_err(|e| format!("unable to open {}: {e}", path.display()))?;
         let decoder = rodio::Decoder::try_from(file)
@@ -120,6 +123,7 @@ impl AudioBackend for RodioAudioBackend {
         player.play();
         self.player = Some(player);
         self.stream_meta = Some(meta);
+        self.position_offset_ms = 0;
 
         Ok(probed_ms)
     }
@@ -138,6 +142,7 @@ impl AudioBackend for RodioAudioBackend {
 
     fn stop(&mut self) {
         self.stream_meta = None;
+        self.position_offset_ms = 0;
         if let Some(player) = self.player.take() {
             player.stop();
         }
@@ -146,6 +151,8 @@ impl AudioBackend for RodioAudioBackend {
     fn seek(&mut self, pos_ms: u64) -> Result<(), String> {
         if let Some(player) = &self.player {
             if player.try_seek(Duration::from_millis(pos_ms)).is_ok() {
+                // `rodio::Player::try_seek` sets its internal `TrackPosition` to absolute `pos_ms`.
+                self.position_offset_ms = 0;
                 return Ok(());
             }
 
@@ -196,6 +203,10 @@ impl AudioBackend for RodioAudioBackend {
                     if let Some(old) = self.player.replace(new_player) {
                         old.stop();
                     }
+                    // The new `rodio::Player`'s `TrackPosition` starts at 0 even though `decoder`
+                    // was pre-seeked to `pos_ms`; carry `pos_ms` as the base offset until any
+                    // subsequent in-place `player.try_seek` resets `TrackPosition` to absolute time.
+                    self.position_offset_ms = pos_ms;
                     return Ok(());
                 }
             }
@@ -215,7 +226,10 @@ impl AudioBackend for RodioAudioBackend {
     fn position_ms(&self) -> u64 {
         self.player
             .as_ref()
-            .map(|p| p.get_pos().as_millis() as u64)
+            .map(|p| {
+                self.position_offset_ms
+                    .saturating_add(p.get_pos().as_millis() as u64)
+            })
             .unwrap_or(0)
     }
 

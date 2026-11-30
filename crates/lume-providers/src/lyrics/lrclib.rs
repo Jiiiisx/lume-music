@@ -5,10 +5,15 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
 use crate::lyrics::lrc::parse_lrc;
+use crate::lyrics::lyrics_metadata_matches;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LrclibRecord {
+    #[serde(default)]
+    track_name: Option<String>,
+    #[serde(default)]
+    artist_name: Option<String>,
     synced_lyrics: Option<String>,
     plain_lyrics: Option<String>,
     duration: Option<f64>,
@@ -139,6 +144,18 @@ impl LrclibClient {
             if rec.instrumental {
                 continue;
             }
+            let cand_dur_ms = rec
+                .duration
+                .filter(|&d| d > 0.0)
+                .map(|d| (d * 1000.0).round() as u64);
+            if !lyrics_metadata_matches(
+                track,
+                rec.track_name.as_deref(),
+                rec.artist_name.as_deref(),
+                cand_dur_ms,
+            ) {
+                continue;
+            }
             let diff = match (track.duration_ms > 0, rec.duration) {
                 (true, Some(dur)) => (dur - target_secs).abs(),
                 (true, None) => 5.0,
@@ -237,6 +254,46 @@ mod tests {
         assert_eq!(result.synced[0].text, "Matched Line");
         assert_eq!(result.provider, "lrclib");
 
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lrclib_search_rejects_mismatched_title_even_with_closer_duration() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"[
+                {"trackName":"Saranghapnida (Indonesian Version)","artistName":"Astrid, Tim","syncedLyrics":"[00:22.90]그댈 사랑합니다","duration":252},
+                {"trackName":"Terpukau","artistName":"Astrid","syncedLyrics":"[00:14.83]Aku memang belum beruntung","duration":254}
+            ]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let track = Track {
+            uid: "spotify:terpukau".into(),
+            source: TrackSource::Spotify {
+                id: "terpukau".into(),
+            },
+            title: "Terpukau".into(),
+            artists: vec!["Astrid".into()],
+            album: Some("Terpukau".into()),
+            duration_ms: 252_000,
+            artwork_ref: None,
+            is_liked: false,
+        };
+
+        let client = LrclibClient::new(format!("http://{addr}"));
+        let result = client.search_best_match(&track).await.unwrap().unwrap();
+        assert_eq!(result.synced[0].text, "Aku memang belum beruntung");
         server.await.unwrap();
     }
 }
