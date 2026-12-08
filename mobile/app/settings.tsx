@@ -15,7 +15,15 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { LumeCore } from '../modules/lume-core';
 import { AmbientBackdrop } from '../src/components/AmbientBackdrop';
+import { QrScannerModal } from '../src/components/QrScannerModal';
 import { usePlayer } from '../src/context/PlayerContext';
+import {
+  clearSavedSyncCode,
+  formatSyncSummary,
+  loadSavedSyncCode,
+  loadSyncMeta,
+  saveSyncCode,
+} from '../src/services/cloudSync';
 import {
   clearSpotifySession,
   connectSpotifyMobile,
@@ -24,7 +32,12 @@ import {
   syncSpotifyNow,
 } from '../src/services/spotifyAuth';
 import { LumeTheme } from '../src/theme';
-import { formatBytes, type AudioQuality, type HealthCheckDto } from '../src/types';
+import {
+  formatBytes,
+  type AudioQuality,
+  type HealthCheckDto,
+  type ParsedSyncCodeDto,
+} from '../src/types';
 
 const QUALITY_OPTIONS: { value: AudioQuality; label: string; desc: string }[] = [
   { value: 'low', label: 'Hemat', desc: '~64 kbps' },
@@ -51,30 +64,116 @@ export default function SettingsModal() {
     offlineBytes,
     clearAllOffline,
     refreshLibraryState,
+    syncCloudPlaylistsNow,
   } = usePlayer();
 
   const [clientId, setClientId] = useState('');
   const [spotifyConnected, setSpotifyConnected] = useState(false);
   const [health, setHealth] = useState<HealthCheckDto | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [syncInfo, setSyncInfo] = useState<ParsedSyncCodeDto | null>(null);
+  const [syncStatusText, setSyncStatusText] = useState<string | null>(null);
+  const [syncCodeInput, setSyncCodeInput] = useState('');
+  const [qrOpen, setQrOpen] = useState(false);
 
   useEffect(() => {
     void (async () => {
-      const [cid, token] = await Promise.all([
+      const [cid, token, savedCode, savedMeta] = await Promise.all([
         loadSpotifyClientId(),
         loadSpotifyTokenSet(),
+        loadSavedSyncCode(),
+        loadSyncMeta(),
       ]);
       setClientId(cid);
       setSpotifyConnected(token !== null);
+      if (savedMeta?.lastSummary) {
+        setSyncStatusText(savedMeta.lastSummary);
+      }
       if (LumeCore.isAvailable()) {
         try {
           setHealth(await LumeCore.healthCheck());
         } catch {
           // Ignore.
         }
+        if (savedCode) {
+          try {
+            setSyncInfo(await LumeCore.parseSyncCode(savedCode));
+          } catch {
+            // Ignore malformed legacy value.
+          }
+        }
       }
     })();
   }, []);
+
+  const handlePairSyncCode = async (rawCode: string) => {
+    const trimmed = rawCode.trim();
+    if (!trimmed) {
+      Alert.alert('Cloud Sync', 'Tempel Sync Code dari Lume Music Desktop terlebih dahulu.');
+      return;
+    }
+    setBusy('Menghubungkan & menyinkronkan playlist...');
+    try {
+      const parsed = await saveSyncCode(trimmed);
+      setSyncInfo(parsed);
+      setSyncCodeInput('');
+      if (!isOfflineMode) {
+        const report = await syncCloudPlaylistsNow(false);
+        if (report) {
+          const summary = formatSyncSummary(report);
+          setSyncStatusText(summary);
+          Alert.alert('Cloud Sync Aktif', summary);
+        }
+      } else {
+        setSyncStatusText('Terhubung (menunggu koneksi internet untuk sync pertama).');
+        Alert.alert('Cloud Sync Terhubung', 'Sinkronisasi otomatis berjalan begitu online.');
+      }
+    } catch (err) {
+      Alert.alert('Pairing Gagal', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSyncCloudNow = async () => {
+    if (isOfflineMode) {
+      notifyOffline('Hubungkan internet untuk menyinkronkan playlist cloud.');
+      return;
+    }
+    setBusy('Menyinkronkan playlist terenkripsi...');
+    try {
+      const report = await syncCloudPlaylistsNow(false);
+      if (report) {
+        const summary = formatSyncSummary(report);
+        setSyncStatusText(summary);
+      }
+    } catch (err) {
+      Alert.alert('Cloud Sync Gagal', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleUnlinkCloudSync = () => {
+    Alert.alert(
+      'Putuskan Cloud Playlist Sync?',
+      'Playlist yang sudah ada di iPhone tetap aman, tetapi perubahan berikutnya tidak lagi tersinkron dengan Desktop.',
+      [
+        { text: 'Batal', style: 'cancel' },
+        {
+          text: 'Putuskan',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              await clearSavedSyncCode();
+              setSyncInfo(null);
+              setSyncStatusText(null);
+            })();
+          },
+        },
+      ]
+    );
+  };
 
   const handleConnectSpotify = async () => {
     if (isOfflineMode) {
@@ -151,6 +250,87 @@ export default function SettingsModal() {
               <Text style={styles.busyText}>{busy}</Text>
             </View>
           )}
+
+          <View style={styles.panel}>
+            <View style={styles.panelTitleRow}>
+              <Text style={styles.panelTitle}>Cloud Playlist Sync (E2EE)</Text>
+              <View
+                style={[
+                  styles.statusBadge,
+                  syncInfo ? styles.statusBadgeOnline : styles.statusBadgeOffline,
+                ]}
+              >
+                <Ionicons
+                  name={syncInfo ? 'cloud-done' : 'qr-code-outline'}
+                  size={12}
+                  color={syncInfo ? LumeTheme.emerald : LumeTheme.amber}
+                />
+                <Text
+                  style={[
+                    styles.statusBadgeText,
+                    { color: syncInfo ? '#6EE7B7' : '#FDE68A' },
+                  ]}
+                >
+                  {syncInfo ? 'Terhubung' : 'Belum Dipair'}
+                </Text>
+              </View>
+            </View>
+            <Text style={styles.rowDesc}>
+              Sinkronisasi playlist Spotify & YouTube Music dua arah dengan Laptop tanpa login
+              (enkripsi end-to-end AES-256-GCM).
+            </Text>
+
+            {syncInfo ? (
+              <>
+                <Text style={styles.rowDesc}>
+                  Vault <Text style={styles.mono}>{syncInfo.vault_id_preview}</Text> •{' '}
+                  {syncInfo.relay_url}
+                </Text>
+                {syncStatusText && (
+                  <Text style={[styles.rowDesc, { color: '#6EE7B7' }]}>{syncStatusText}</Text>
+                )}
+                <View style={styles.btnRow}>
+                  <Pressable
+                    onPress={() => void handleSyncCloudNow()}
+                    style={[styles.btn, { flex: 1, backgroundColor: '#FFFFFF' }]}
+                  >
+                    <Text style={styles.btnTextDark}>Sync Now</Text>
+                  </Pressable>
+                  <Pressable onPress={() => setQrOpen(true)} style={[styles.btn, styles.ghostBtn]}>
+                    <Ionicons name="qr-code-outline" size={16} color="#FFFFFF" />
+                  </Pressable>
+                  <Pressable onPress={handleUnlinkCloudSync} style={styles.dangerIconBtn}>
+                    <Ionicons name="unlink-outline" size={18} color={LumeTheme.rose} />
+                  </Pressable>
+                </View>
+              </>
+            ) : (
+              <>
+                <Pressable
+                  onPress={() => setQrOpen(true)}
+                  style={[styles.btn, { backgroundColor: '#FFFFFF', flexDirection: 'row', gap: 8 }]}
+                >
+                  <Ionicons name="qr-code-outline" size={17} color={LumeTheme.inkDark} />
+                  <Text style={styles.btnTextDark}>Scan QR Code dari Desktop</Text>
+                </Pressable>
+                <TextInput
+                  value={syncCodeInput}
+                  onChangeText={setSyncCodeInput}
+                  placeholder="Atau tempel Sync Code (lume-sync-v1:...)"
+                  placeholderTextColor={LumeTheme.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={styles.input}
+                />
+                <Pressable
+                  onPress={() => void handlePairSyncCode(syncCodeInput)}
+                  style={[styles.btn, styles.ghostBtn]}
+                >
+                  <Text style={styles.btnTextWhite}>Hubungkan Sync Code</Text>
+                </Pressable>
+              </>
+            )}
+          </View>
 
           <View style={styles.panel}>
             <View style={styles.panelTitleRow}>
@@ -331,6 +511,14 @@ export default function SettingsModal() {
             </Text>
           </View>
         </ScrollView>
+        <QrScannerModal
+          visible={qrOpen}
+          onClose={() => setQrOpen(false)}
+          onScanned={(code) => {
+            setQrOpen(false);
+            void handlePairSyncCode(code);
+          }}
+        />
       </SafeAreaView>
     </AmbientBackdrop>
   );
@@ -513,6 +701,11 @@ const styles = StyleSheet.create({
     color: LumeTheme.inkDark,
     fontWeight: '800',
     fontSize: 13.5,
+  },
+  ghostBtn: {
+    backgroundColor: 'rgba(255, 255, 255, 0.11)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
   },
   dangerIconBtn: {
     width: 42,

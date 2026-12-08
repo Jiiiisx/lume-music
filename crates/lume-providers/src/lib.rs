@@ -2,6 +2,7 @@ pub mod local;
 pub mod lyrics;
 pub mod smart_shuffle;
 pub mod spotify;
+pub mod sync;
 pub mod ytm;
 
 pub use local::{
@@ -13,6 +14,10 @@ pub use lyrics::{
 };
 pub use smart_shuffle::{
     blend_and_filter_recommendations, generate_smart_shuffle_recommendations,
+};
+pub use sync::{
+    decrypt_snapshot, encrypt_snapshot, generate_sync_code, parse_sync_code, CloudSyncClient,
+    CloudSyncReport, ParsedSyncCodeInfo, SyncCredentials, SYNC_CODE_PREFIX,
 };
 pub use spotify::{
     build_authorize_url, build_fallback_search_query, canonical_playlist_url, clean_track_title,

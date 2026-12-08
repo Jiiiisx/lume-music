@@ -36,6 +36,7 @@ export function TrackActionSheet() {
     downloadOffline,
     removeOffline,
     refreshLibraryState,
+    scheduleCloudPlaylistSync,
     notifyOffline,
   } = usePlayer();
 
@@ -63,6 +64,7 @@ export function TrackActionSheet() {
     try {
       await LumeCore.addTrackToPlaylist(playlistId, menuTrack);
       await refreshLibraryState();
+      scheduleCloudPlaylistSync();
       Alert.alert('Ditambahkan', `"${menuTrack.title}" masuk ke "${playlistName}".`);
       dismiss();
     } catch (err) {
@@ -104,6 +106,7 @@ export function TrackActionSheet() {
         menuTrackContext.position
       );
       await refreshLibraryState();
+      scheduleCloudPlaylistSync();
       menuTrackContext.onRemoved?.();
       dismiss();
     } catch (err) {

@@ -7,4 +7,6 @@ mobile/android/
 mobile/dist/
 mobile/modules/lume-core/ios/Generated/
 mobile/modules/lume-core/ios/Frameworks/
+sync-relay/node_modules/
+sync-relay/.wrangler/
 

@@ -20,6 +20,7 @@ lume-audio.workspace = true
 lume-core.workspace = true
 lume-providers.workspace = true
 lume-storage.workspace = true
+qrcode.workspace = true
 raw-window-handle.workspace = true
 reqwest.workspace = true
 rfd.workspace = true

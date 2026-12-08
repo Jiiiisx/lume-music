@@ -21,11 +21,14 @@ impl SpotifyTokenSet {
     }
 }
 
-/// Encrypted bundle storing the two cleanly separated Spotify OAuth sessions.
+/// Encrypted bundle storing the two cleanly separated Spotify OAuth sessions
+/// and optional E2EE cloud playlist sync code.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpotifyTokenBundle {
     pub web_api: Option<SpotifyTokenSet>,
     pub playback: Option<SpotifyTokenSet>,
+    #[serde(default)]
+    pub cloud_sync_code: Option<String>,
 }
 
 /// Windows DPAPI-backed token store (`%LOCALAPPDATA%\LumeMusic\tokens.dpapi`).
@@ -91,6 +94,19 @@ impl TokenStore {
     pub fn save_playback(&self, token: Option<SpotifyTokenSet>) -> Result<(), StorageError> {
         let mut bundle = self.load().unwrap_or_default();
         bundle.playback = token;
+        self.save(&bundle)
+    }
+
+    pub fn load_cloud_sync_code(&self) -> Result<Option<String>, StorageError> {
+        Ok(self.load()?.cloud_sync_code)
+    }
+
+    pub fn save_cloud_sync_code(&self, code: Option<String>) -> Result<(), StorageError> {
+        let mut bundle = self.load().unwrap_or_default();
+        bundle.cloud_sync_code = code.and_then(|s| {
+            let trimmed = s.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
         self.save(&bundle)
     }
 

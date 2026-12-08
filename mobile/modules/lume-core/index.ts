@@ -4,6 +4,7 @@ import type {
   ArtistProfile,
   ArtistSummary,
   AudioQuality,
+  CloudSyncReportDto,
   DynamicPaletteDto,
   HealthCheckDto,
   LyricsData,
@@ -11,6 +12,7 @@ import type {
   NetworkStatusDto,
   OfflineCoverBackfillDto,
   OfflineEntryDto,
+  ParsedSyncCodeDto,
   PlayableStreamDto,
   Playlist,
   RemotePlaylistDetail,
@@ -78,6 +80,9 @@ interface NativeLumeCoreModule {
     limit: number
   ): Promise<string>;
   setAudioQuality?(quality: string): Promise<void>;
+  generateSyncCode?(relayUrl: string): Promise<string>;
+  parseSyncCode?(syncCode: string): Promise<string>;
+  syncPlaylistsCloud?(syncCode: string): Promise<string>;
   setKeepScreenAwake(enabled: boolean): void;
   showAudioRoutePicker(): void;
   enableRemoteTrackCommands(): void;
@@ -372,6 +377,30 @@ export const LumeCore = {
   async setAudioQuality(quality: AudioQuality): Promise<void> {
     if (!native?.setAudioQuality) return;
     await native.setAudioQuality(quality);
+  },
+
+  async generateSyncCode(relayUrl: string): Promise<string> {
+    const mod = ensureNative();
+    if (!mod.generateSyncCode) {
+      throw new Error('Cloud Sync membutuhkan build iOS .ipa terbaru.');
+    }
+    return mod.generateSyncCode(relayUrl);
+  },
+
+  async parseSyncCode(syncCode: string): Promise<ParsedSyncCodeDto> {
+    const mod = ensureNative();
+    if (!mod.parseSyncCode) {
+      throw new Error('Cloud Sync membutuhkan build iOS .ipa terbaru.');
+    }
+    return JSON.parse(await mod.parseSyncCode(syncCode)) as ParsedSyncCodeDto;
+  },
+
+  async syncPlaylistsCloud(syncCode: string): Promise<CloudSyncReportDto> {
+    const mod = ensureNative();
+    if (!mod.syncPlaylistsCloud) {
+      throw new Error('Cloud Sync membutuhkan build iOS .ipa terbaru.');
+    }
+    return JSON.parse(await mod.syncPlaylistsCloud(syncCode)) as CloudSyncReportDto;
   },
 
   setKeepScreenAwake(enabled: boolean): void {

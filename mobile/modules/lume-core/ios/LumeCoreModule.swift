@@ -554,5 +554,23 @@ public class LumeCoreModule: Module {
         try core.setAudioQuality(quality: quality)
       }
     }
+
+    AsyncFunction("generateSyncCode") { (relayUrl: String, promise: Promise) in
+      self.runAsync(promise) { core in
+        try core.generateSyncCode(relayUrl: relayUrl)
+      }
+    }
+
+    AsyncFunction("parseSyncCode") { (syncCode: String, promise: Promise) in
+      self.runAsync(promise) { core in
+        try core.parseSyncCodeJson(syncCode: syncCode)
+      }
+    }
+
+    AsyncFunction("syncPlaylistsCloud") { (syncCode: String, promise: Promise) in
+      self.runAsync(promise) { core in
+        try core.syncPlaylistsCloudJson(syncCode: syncCode)
+      }
+    }
   }
 }

@@ -95,6 +95,8 @@ pub struct AppConfig {
     pub yt_dlp_path: Option<PathBuf>,
     pub local_folders: Vec<PathBuf>,
     pub playlist_sorts: BTreeMap<String, PlaylistSort>,
+    pub sync_enabled: bool,
+    pub sync_relay_url: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -109,6 +111,8 @@ impl Default for AppConfig {
             yt_dlp_path: None,
             local_folders: Vec::new(),
             playlist_sorts: BTreeMap::new(),
+            sync_enabled: false,
+            sync_relay_url: None,
         }
     }
 }

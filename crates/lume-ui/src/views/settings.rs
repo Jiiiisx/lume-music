@@ -1,12 +1,14 @@
 use std::path::Path;
 
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input, toggler};
+use iced::widget::{
+    button, column, container, image, row, scrollable, space, text, text_input, toggler,
+};
 use iced::{Alignment, Background, Color, Element, Length};
 use lume_providers::{SpotifyAccountTier, SPOTIFY_WEB_API_REDIRECT_URI};
 use lume_storage::{AppConfig, AudioQuality, GlassmorphismMode, LyricsVisualMode};
 
 use crate::theme::{AccentTheme, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD};
-use crate::views::{Message, SpotifySettingsProps};
+use crate::views::{CloudSyncSettingsProps, Message, SpotifySettingsProps};
 use crate::widgets::{
     glass_button_style, glass_card_style, glass_input_style, glass_panel, hidden_scrollbar,
     icon_folder, icon_link, icon_plus, icon_refresh, icon_trash, primary_pill_button_style,
@@ -19,6 +21,7 @@ pub fn view_settings<'a>(
     scan_summary: Option<&'a str>,
     yt_dlp_detected: Option<&'a Path>,
     spotify: SpotifySettingsProps<'a>,
+    cloud_sync: CloudSyncSettingsProps<'a>,
     accent: AccentTheme,
 ) -> Element<'a, Message> {
 
@@ -460,6 +463,176 @@ pub fn view_settings<'a>(
         .width(Length::Fill)
         .style(glass_card_style);
 
+    let mut cloud_sync_col = column![
+        text("Cloud Playlist Sync (E2EE • No Login)")
+            .size(16)
+            .font(FONT_SEMIBOLD)
+            .color(TEXT_PRIMARY),
+        text("Syncs your Spotify & YouTube Music playlists automatically between Desktop and iPhone using end-to-end AES-256-GCM encryption via a Cloudflare Workers + D1 relay. Local audio files on Desktop stay untouched.")
+            .size(12)
+            .color(TEXT_SECONDARY),
+    ]
+    .spacing(10);
+
+    if cloud_sync.enabled {
+        let vault_label = cloud_sync
+            .vault_preview
+            .map(|v| format!("Vault linked: {v} • Relay: {}", cloud_sync.relay_url_input))
+            .unwrap_or_else(|| format!("Vault linked • Relay: {}", cloud_sync.relay_url_input));
+
+        cloud_sync_col = cloud_sync_col.push(text(vault_label).size(12).color(TEXT_PRIMARY));
+
+        if let Some(status) = cloud_sync.status_text {
+            cloud_sync_col = cloud_sync_col.push(text(status).size(12).color(accent.light));
+        }
+
+        let mut qr_and_actions = row![].spacing(16).align_y(Alignment::Center);
+        if let Some(handle) = cloud_sync.qr_handle {
+            qr_and_actions = qr_and_actions.push(
+                container(image(handle.clone()).width(172).height(172))
+                    .padding(6)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::WHITE)),
+                        border: iced::border::rounded(14.0),
+                        ..Default::default()
+                    }),
+            );
+        }
+
+        let mut right_actions = column![
+            text("Scan this QR code in Lume Music iPhone → Settings → Cloud Playlist Sync, or copy the Sync Code below.")
+                .size(12)
+                .color(TEXT_SECONDARY),
+            row![
+                button(
+                    row![
+                        icon_refresh(12.0, accent.on_primary),
+                        text(if cloud_sync.syncing { "Syncing..." } else { "Sync Now" })
+                            .size(12)
+                            .font(FONT_SEMIBOLD)
+                            .color(accent.on_primary),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 16])
+                .style(primary_pill_button_style(accent))
+                .on_press(Message::TriggerCloudSyncNow),
+                button(text("Copy Sync Code").size(12).font(FONT_MEDIUM))
+                    .padding([8, 14])
+                    .style(glass_button_style(false, accent))
+                    .on_press(Message::CopyCloudSyncCode),
+                button(
+                    text(if cloud_sync.show_code { "Hide Code" } else { "Show Code" })
+                        .size(12)
+                        .font(FONT_MEDIUM)
+                )
+                .padding([8, 14])
+                .style(glass_button_style(false, accent))
+                .on_press(Message::ToggleShowCloudSyncCode),
+                button(
+                    row![
+                        icon_trash(12.0, ICON_LIGHT),
+                        text("Unlink").size(12).font(FONT_MEDIUM),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 14])
+                .style(glass_button_style(false, accent))
+                .on_press(Message::UnlinkCloudSync),
+            ]
+            .spacing(8)
+            .wrap(),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        if cloud_sync.show_code {
+            if let Some(code) = cloud_sync.raw_code {
+                right_actions = right_actions.push(
+                    container(text(code).size(11).color(TEXT_PRIMARY))
+                        .padding([8, 12])
+                        .width(Length::Fill)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.32))),
+                            border: iced::border::rounded(10.0),
+                            ..Default::default()
+                        }),
+                );
+            }
+        }
+
+        qr_and_actions = qr_and_actions.push(right_actions);
+        cloud_sync_col = cloud_sync_col.push(qr_and_actions);
+    } else {
+        cloud_sync_col = cloud_sync_col
+            .push(
+                row![
+                    text_input(
+                        "Cloudflare Worker Relay URL (e.g. https://lume-sync-relay.<subd>.workers.dev)",
+                        cloud_sync.relay_url_input,
+                    )
+                    .on_input(Message::SyncRelayUrlChanged)
+                    .on_submit(Message::GenerateCloudSyncKey)
+                    .style(glass_input_style(accent))
+                    .padding([9, 14])
+                    .width(Length::Fill),
+                    button(
+                        row![
+                            icon_plus(12.0, accent.on_primary),
+                            text("Generate Sync Key")
+                                .size(12)
+                                .font(FONT_SEMIBOLD)
+                                .color(accent.on_primary),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([9, 16])
+                    .style(primary_pill_button_style(accent))
+                    .on_press(Message::GenerateCloudSyncKey),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .push(
+                row![
+                    text_input(
+                        "Or paste an existing Sync Code (lume-sync-v1:...) from another device...",
+                        cloud_sync.link_code_input,
+                    )
+                    .on_input(Message::SyncLinkCodeChanged)
+                    .on_submit(Message::LinkCloudSyncCode)
+                    .style(glass_input_style(accent))
+                    .padding([9, 14])
+                    .width(Length::Fill),
+                    button(
+                        row![
+                            icon_link(12.0, ICON_LIGHT),
+                            text("Link Code").size(12).font(FONT_MEDIUM),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([9, 16])
+                    .style(glass_button_style(false, accent))
+                    .on_press(Message::LinkCloudSyncCode),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+
+        if let Some(status) = cloud_sync.status_text {
+            cloud_sync_col = cloud_sync_col.push(text(status).size(12).color(accent.light));
+        }
+    }
+
+    let cloud_sync_card = container(cloud_sync_col.width(Length::Fill))
+        .padding(18)
+        .width(Length::Fill)
+        .style(glass_card_style);
+
     let spotify_card = container(spotify_section.width(Length::Fill))
         .padding(18)
         .width(Length::Fill)
@@ -479,6 +652,7 @@ pub fn view_settings<'a>(
         scrollable(
             column![
                 text("Settings").size(24).font(FONT_BOLD).color(TEXT_PRIMARY),
+                cloud_sync_card,
                 appearance_card,
                 behavior_card,
                 spotify_card,

@@ -2092,6 +2092,32 @@ impl LumeMobileCore {
             .map_err(|e| LumeFfiError::network(e.to_string()))?;
         to_json(&tracks)
     }
+
+    /// Generates a fresh 256-bit zero-knowledge E2EE Sync Code embedding `relay_url`.
+    pub fn generate_sync_code(&self, relay_url: String) -> Result<String, LumeFfiError> {
+        lume_providers::generate_sync_code(&relay_url)
+            .map_err(|e| LumeFfiError::invalid(e.to_string()))
+    }
+
+    /// Validates a `lume-sync-v1:...` Sync Code and returns non-secret summary JSON.
+    pub fn parse_sync_code_json(&self, sync_code: String) -> Result<String, LumeFfiError> {
+        let creds = lume_providers::parse_sync_code(&sync_code)
+            .map_err(|e| LumeFfiError::invalid(e.to_string()))?;
+        to_json(&creds.summary())
+    }
+
+    /// Runs a full bidirectional E2EE cloud playlist sync (`GET -> decrypt -> merge -> encrypt -> PUT`)
+    /// using an independent WAL SQLite handle so UI/playback queries are never blocked during network I/O.
+    pub fn sync_playlists_cloud_json(&self, sync_code: String) -> Result<String, LumeFfiError> {
+        let creds = lume_providers::parse_sync_code(&sync_code)
+            .map_err(|e| LumeFfiError::invalid(e.to_string()))?;
+        let client = lume_providers::CloudSyncClient::new();
+        let report = self
+            .runtime
+            .block_on(client.sync_now_path(&self.db_path, &creds))
+            .map_err(|e| LumeFfiError::network(e.to_string()))?;
+        to_json(&report)
+    }
 }
 
 #[cfg(test)]

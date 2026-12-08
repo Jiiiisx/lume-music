@@ -1,0 +1,19 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "lume-sync-relay",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-08",
+	"observability": {
+		"enabled": true,
+		"traces": {
+			"enabled": true
+		}
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "lume-sync-db",
+			"database_id": "90df1077-8e6d-45b8-9f08-4125d84a20b1"
+		}
+	]
+}

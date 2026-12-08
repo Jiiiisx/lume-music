@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use iced::futures::SinkExt;
 use iced::widget::{container, image, mouse_area, operation, row, shader, stack};
-use iced::{window, Background, Color, Element, Length, Subscription, Task, Theme};
+use iced::{clipboard, window, Background, Color, Element, Length, Subscription, Task, Theme};
 use lume_audio::{
     cached_audio_path_if_present, default_audio_cache_dir, AudioCommand, AudioEngineHandle,
     AudioEvent,
@@ -19,12 +19,13 @@ use lume_providers::{
     canonical_playlist_url, compact_artwork_url, detect_yt_dlp_binary, ensure_fresh_token,
     fetch_spotify_album_embed, fetch_spotify_artist_embed, fetch_spotify_chart_tracks,
     fetch_spotify_track_oembed_cover, find_sidecar_lrc, find_sidecar_ttml,
-    generate_smart_shuffle_recommendations, import_spotify_playlist_url,
-    is_unvalidated_legacy_lrc_red, login_spotify_playback,
-    login_spotify_web_api, needs_spotify_album_artwork, parse_exportify_csv, parse_lrc, parse_ttml,
-    read_embedded_lyrics, resolve_spotify_to_ytm_video_id, LocalProvider, LrclibClient,
-    LyricsPlusClient, SpotifyAccountTier, SpotifyApiError, SpotifyCatalogSearchResult,
-    SpotifyUserProfile, SpotifyWebClient, YouTubeMusicProvider, SPOTIFY_PLAYBACK_CLIENT_ID,
+    generate_smart_shuffle_recommendations, generate_sync_code, import_spotify_playlist_url,
+    is_unvalidated_legacy_lrc_red, login_spotify_playback, login_spotify_web_api,
+    needs_spotify_album_artwork, parse_exportify_csv, parse_lrc, parse_sync_code, parse_ttml,
+    read_embedded_lyrics, resolve_spotify_to_ytm_video_id, CloudSyncClient, LocalProvider,
+    LrclibClient, LyricsPlusClient, SpotifyAccountTier, SpotifyApiError,
+    SpotifyCatalogSearchResult, SpotifyUserProfile, SpotifyWebClient, YouTubeMusicProvider,
+    SPOTIFY_PLAYBACK_CLIENT_ID,
 };
 use lume_storage::{
     AppConfig, ArtCache, Database, GlassmorphismMode, LyricsCacheLookup, SpotifyTokenBundle,
@@ -39,6 +40,7 @@ use crate::lyrics_anim::{
 };
 use crate::platform::smtc::{extract_hwnd, SmtcController};
 use crate::platform::apply_window_glass_mode;
+use crate::sync_qr::render_sync_qr_handle;
 use crate::theme::{
     decode_art_blur_rgba, extract_palette, AccentTheme, AlbumPalette, DynamicBackdropProgram,
 };
@@ -51,8 +53,9 @@ use crate::views::queue_drawer::view_queue_drawer;
 use crate::views::settings::view_settings;
 use crate::views::titlebar::view_titlebar;
 use crate::views::{
-    ActiveNav, ChartRegion, Message, NowPlayingInfo, PlaylistSort, SearchTab, SmtcAction,
-    SourceFilter, SpotifySearchError, SpotifySettingsProps, SpotifySyncReport, ViewMode,
+    ActiveNav, ChartRegion, CloudSyncSettingsProps, Message, NowPlayingInfo, PlaylistSort,
+    SearchTab, SmtcAction, SourceFilter, SpotifySearchError, SpotifySettingsProps,
+    SpotifySyncReport, ViewMode,
 };
 
 /// Bounded in-memory Browse thumbnail cache (`800 × 96×96×4 ≈ 28.8 MiB` max RAM),
@@ -661,6 +664,20 @@ pub struct LumeApp {
 
     smtc: SmtcController,
     smtc_tx: UnboundedSender<SmtcAction>,
+    cloud_sync: CloudSyncUiState,
+}
+
+#[derive(Default)]
+struct CloudSyncUiState {
+    code: Option<String>,
+    relay_url_input: String,
+    link_code_input: String,
+    vault_preview: Option<String>,
+    qr_handle: Option<image::Handle>,
+    syncing: bool,
+    show_code: bool,
+    status_text: Option<String>,
+    debounce_seq: u64,
 }
 
 impl LumeApp {
@@ -682,6 +699,24 @@ impl LumeApp {
         let token_store = TokenStore::open_default();
         let tokens = token_store.load().unwrap_or_default();
         let spotify_client_id_input = config.spotify_client_id.clone().unwrap_or_default();
+
+        let saved_sync_code = tokens.cloud_sync_code.clone();
+        let mut cloud_sync = CloudSyncUiState {
+            relay_url_input: config
+                .sync_relay_url
+                .clone()
+                .unwrap_or_else(|| "https://lume-sync-relay.lume-sync-relay.workers.dev".into()),
+            ..Default::default()
+        };
+        if let Some(code) = saved_sync_code {
+            if let Ok(creds) = parse_sync_code(&code) {
+                let info = creds.summary();
+                cloud_sync.relay_url_input = info.relay_url;
+                cloud_sync.vault_preview = Some(info.vault_id_preview);
+                cloud_sync.qr_handle = render_sync_qr_handle(&code);
+                cloud_sync.code = Some(code);
+            }
+        }
 
         let art_cache = Arc::new(Mutex::new(ArtCache::new(
             ArtCache::default_cache_dir(),
@@ -858,6 +893,7 @@ impl LumeApp {
             scan_summary: None,
             smtc: SmtcController::new(),
             smtc_tx,
+            cloud_sync,
         };
 
         let mut startup_tasks = vec![window::oldest().map(|id| {
@@ -911,6 +947,10 @@ impl LumeApp {
             startup_tasks.push(app.preload_thumbnails_task(recent_keys));
             startup_tasks.push(app.spawn_spotify_artwork_enrichment_task(&recent_snapshot));
         }
+        if app.config.sync_enabled && app.cloud_sync.code.is_some() {
+            startup_tasks.push(app.spawn_cloud_sync_task(true));
+        }
+
         startup_tasks.push(app.spawn_home_charts_tasks(app.home_region, false));
 
         (app, Task::batch(startup_tasks))
@@ -1400,6 +1440,7 @@ impl LumeApp {
                 self.modal_error = None;
             }
             Message::CreatePlaylistSubmitted => {
+                let mut created = false;
                 match validate_playlist_name(&self.new_playlist_input) {
                     Ok(name) => {
                         if let Ok(db) = self.db.lock() {
@@ -1410,12 +1451,16 @@ impl LumeApp {
                                     self.modal_error = None;
                                     self.nav = ActiveNav::Playlist(pl.id);
                                     self.playlist_tracks.clear();
+                                    created = true;
                                 }
                                 Err(e) => self.modal_error = Some(e.to_string()),
                             }
                         }
                     }
                     Err(msg) => self.modal_error = Some(msg.to_string()),
+                }
+                if created {
+                    return self.schedule_debounced_cloud_sync();
                 }
             }
             Message::StartRenamePlaylist(id, name) => {
@@ -1427,23 +1472,29 @@ impl LumeApp {
                 }
             }
             Message::SubmitRenamePlaylist => {
+                let mut renamed = false;
                 if let Some((id, draft)) = self.renaming_playlist.take() {
                     if let Ok(valid) = validate_playlist_name(&draft) {
                         if let Ok(db) = self.db.lock() {
                             match db.rename_playlist(&id, &valid) {
                                 Ok(()) => {
                                     self.playlists = db.list_playlists().unwrap_or_default();
+                                    renamed = true;
                                 }
                                 Err(e) => self.status_toast = Some(e.to_string()),
                             }
                         }
                     }
                 }
+                if renamed {
+                    return self.schedule_debounced_cloud_sync();
+                }
             }
             Message::CancelRenamePlaylist => {
                 self.renaming_playlist = None;
             }
             Message::DeletePlaylist(id) => {
+                let mut deleted = false;
                 if let Ok(db) = self.db.lock() {
                     match db.delete_playlist(&id) {
                         Ok(()) => {
@@ -1456,9 +1507,13 @@ impl LumeApp {
                             if matches!(&self.nav, ActiveNav::Playlist(cur) if cur == &id) {
                                 self.nav = ActiveNav::LocalFiles;
                             }
+                            deleted = true;
                         }
                         Err(e) => self.status_toast = Some(e.to_string()),
                     }
+                }
+                if deleted {
+                    return self.schedule_debounced_cloud_sync();
                 }
             }
             Message::ImportUrlInputChanged(val) => {
@@ -1623,6 +1678,7 @@ impl LumeApp {
                         return Task::batch([
                             self.preload_thumbnails_task(keys),
                             self.spawn_spotify_artwork_enrichment_task(&tracks_snapshot),
+                            self.schedule_debounced_cloud_sync(),
                         ]);
                     }
                     Err(err) => {
@@ -1692,6 +1748,7 @@ impl LumeApp {
             Message::AddTrackToPlaylist { playlist_id, track } => {
                 self.open_track_menu_uid = None;
                 self.player_menu_open = false;
+                let mut mutated = false;
                 if let Ok(db) = self.db.lock() {
                     let _ = db.upsert_track(&track, None);
                     match db.add_track_to_playlist(&playlist_id, &track.uid) {
@@ -1702,9 +1759,13 @@ impl LumeApp {
                                     db.get_playlist_tracks(&playlist_id).unwrap_or_default();
                             }
                             self.status_toast = Some(format!("Added \"{}\" to playlist", track.title));
+                            mutated = true;
                         }
                         Err(e) => self.status_toast = Some(e.to_string()),
                     }
+                }
+                if mutated {
+                    return self.schedule_debounced_cloud_sync();
                 }
             }
             Message::RemoveTrackFromPlaylist {
@@ -1712,15 +1773,20 @@ impl LumeApp {
                 position,
             } => {
                 self.open_track_menu_uid = None;
+                let mut mutated = false;
                 if let Ok(db) = self.db.lock() {
                     match db.remove_track_from_playlist(&playlist_id, position) {
                         Ok(()) => {
                             self.playlists = db.list_playlists().unwrap_or_default();
                             self.playlist_tracks =
                                 db.get_playlist_tracks(&playlist_id).unwrap_or_default();
+                            mutated = true;
                         }
                         Err(e) => self.status_toast = Some(e.to_string()),
                     }
+                }
+                if mutated {
+                    return self.schedule_debounced_cloud_sync();
                 }
             }
             Message::ReorderPlaylistTrack {
@@ -1728,14 +1794,19 @@ impl LumeApp {
                 from,
                 to,
             } => {
+                let mut mutated = false;
                 if let Ok(db) = self.db.lock() {
                     match db.reorder_playlist_track(&playlist_id, from, to) {
                         Ok(()) => {
                             self.playlist_tracks =
                                 db.get_playlist_tracks(&playlist_id).unwrap_or_default();
+                            mutated = true;
                         }
                         Err(e) => self.status_toast = Some(e.to_string()),
                     }
+                }
+                if mutated {
+                    return self.schedule_debounced_cloud_sync();
                 }
             }
             Message::SetPlaylistSort(field) => {
@@ -2280,6 +2351,7 @@ impl LumeApp {
                             "{verb} \"{}\" ({} songs) in your playlists.",
                             pl.name, pl.track_count
                         ));
+                        return self.schedule_debounced_cloud_sync();
                     }
                     Err(err) => {
                         self.status_toast = Some(format!("Failed to save playlist: {err}"));
@@ -3278,6 +3350,154 @@ impl LumeApp {
                     }
                 }
             }
+            Message::SyncRelayUrlChanged(val) => {
+                self.cloud_sync.relay_url_input = val;
+            }
+            Message::SyncLinkCodeChanged(val) => {
+                self.cloud_sync.link_code_input = val;
+            }
+            Message::GenerateCloudSyncKey => {
+                let url = self.cloud_sync.relay_url_input.trim().to_string();
+                match generate_sync_code(&url) {
+                    Ok(code) => {
+                        if let Ok(creds) = parse_sync_code(&code) {
+                            let info = creds.summary();
+                            self.cloud_sync.relay_url_input = info.relay_url.clone();
+                            self.cloud_sync.vault_preview = Some(info.vault_id_preview);
+                            self.cloud_sync.qr_handle = render_sync_qr_handle(&code);
+                            self.cloud_sync.code = Some(code.clone());
+                            self.cloud_sync.link_code_input.clear();
+                            self.config.sync_enabled = true;
+                            self.config.sync_relay_url = Some(info.relay_url);
+                            let _ = self.config.save(&self.config_path);
+                            self.tokens.cloud_sync_code = Some(code.clone());
+                            let _ = self.token_store.save_cloud_sync_code(Some(code));
+                            self.cloud_sync.status_text =
+                                Some("Sync Key generated — syncing playlists...".to_string());
+                            return self.spawn_cloud_sync_task(false);
+                        }
+                    }
+                    Err(err) => {
+                        self.cloud_sync.status_text = Some(format!("Invalid Relay URL: {err}"));
+                        self.status_toast = Some(format!("Invalid Relay URL: {err}"));
+                    }
+                }
+            }
+            Message::LinkCloudSyncCode => {
+                let raw = self.cloud_sync.link_code_input.trim().to_string();
+                match parse_sync_code(&raw) {
+                    Ok(creds) => {
+                        let info = creds.summary();
+                        self.cloud_sync.relay_url_input = info.relay_url.clone();
+                        self.cloud_sync.vault_preview = Some(info.vault_id_preview);
+                        self.cloud_sync.qr_handle = render_sync_qr_handle(&raw);
+                        self.cloud_sync.code = Some(raw.clone());
+                        self.cloud_sync.link_code_input.clear();
+                        self.config.sync_enabled = true;
+                        self.config.sync_relay_url = Some(info.relay_url);
+                        let _ = self.config.save(&self.config_path);
+                        self.tokens.cloud_sync_code = Some(raw.clone());
+                        let _ = self.token_store.save_cloud_sync_code(Some(raw));
+                        self.cloud_sync.status_text =
+                            Some("Sync Code linked — syncing playlists...".to_string());
+                        return self.spawn_cloud_sync_task(false);
+                    }
+                    Err(err) => {
+                        self.cloud_sync.status_text = Some(format!("Invalid Sync Code: {err}"));
+                        self.status_toast = Some(format!("Invalid Sync Code: {err}"));
+                    }
+                }
+            }
+            Message::CopyCloudSyncCode => {
+                if let Some(code) = self.cloud_sync.code.clone() {
+                    self.status_toast = Some("Sync Code copied to clipboard.".to_string());
+                    return clipboard::write(code);
+                }
+            }
+            Message::ToggleShowCloudSyncCode => {
+                self.cloud_sync.show_code = !self.cloud_sync.show_code;
+            }
+            Message::TriggerCloudSyncNow => {
+                if self.cloud_sync.code.is_some() {
+                    return self.spawn_cloud_sync_task(false);
+                }
+            }
+            Message::DebouncedCloudSyncFire(seq) => {
+                if seq == self.cloud_sync.debounce_seq
+                    && self.config.sync_enabled
+                    && self.cloud_sync.code.is_some()
+                {
+                    return self.spawn_cloud_sync_task(true);
+                }
+            }
+            Message::CloudSyncFinished(res) => {
+                self.cloud_sync.syncing = false;
+                match res {
+                    Ok(report) => {
+                        let mut changed_parts = Vec::new();
+                        if report.playlists_added > 0 {
+                            changed_parts.push(format!("+{} playlists", report.playlists_added));
+                        }
+                        if report.playlists_updated > 0 {
+                            changed_parts.push(format!("{} updated", report.playlists_updated));
+                        }
+                        if report.playlists_deleted > 0 {
+                            changed_parts.push(format!("-{} removed", report.playlists_deleted));
+                        }
+                        let direction = match (report.pulled, report.pushed) {
+                            (true, true) => "Pulled & pushed",
+                            (true, false) => "Pulled latest",
+                            (false, true) => "Pushed to cloud",
+                            (false, false) => "Up to date",
+                        };
+                        let detail = if changed_parts.is_empty() {
+                            format!("{direction} • rev #{}", report.revision)
+                        } else {
+                            format!(
+                                "{direction} ({}) • rev #{}",
+                                changed_parts.join(", "),
+                                report.revision
+                            )
+                        };
+                        self.cloud_sync.status_text = Some(detail);
+
+                        if report.local_changed {
+                            if let Ok(db) = self.db.lock() {
+                                self.playlists = db.list_playlists().unwrap_or_default();
+                                if let ActiveNav::Playlist(pl_id) = &self.nav {
+                                    self.playlist_tracks =
+                                        db.get_playlist_tracks(pl_id).unwrap_or_default();
+                                }
+                            }
+                            let snapshot = self.playlist_tracks.clone();
+                            let keys = self.missing_art_keys(&snapshot);
+                            return Task::batch([
+                                self.preload_thumbnails_task(keys),
+                                self.spawn_spotify_artwork_enrichment_task(&snapshot),
+                            ]);
+                        }
+                    }
+                    Err(err) => {
+                        self.cloud_sync.status_text = Some(format!("Sync failed: {err}"));
+                    }
+                }
+            }
+            Message::UnlinkCloudSync => {
+                self.cloud_sync.code = None;
+                self.cloud_sync.vault_preview = None;
+                self.cloud_sync.qr_handle = None;
+                self.cloud_sync.show_code = false;
+                self.cloud_sync.syncing = false;
+                self.cloud_sync.status_text = Some("Unlinked from cloud sync.".to_string());
+                self.config.sync_enabled = false;
+                let _ = self.config.save(&self.config_path);
+                self.tokens.cloud_sync_code = None;
+                let _ = self.token_store.save_cloud_sync_code(None);
+                if let Ok(db) = self.db.lock() {
+                    let _ = db.reset_sync_state();
+                }
+                self.status_toast = Some("Cloud Playlist Sync unlinked.".to_string());
+            }
             Message::Audio(ev) => match ev {
                 AudioEvent::StateChanged(st) => {
                     if st == PlaybackStatus::Stopped && self.resolving_stream {
@@ -3591,6 +3811,17 @@ impl LumeApp {
                                 logging_in_playback: self.spotify_logging_in_playback,
                                 pending_mutations: self.pending_mutations_count,
                                 sync_summary: self.spotify_sync_summary.as_deref(),
+                            },
+                            CloudSyncSettingsProps {
+                                enabled: self.config.sync_enabled && self.cloud_sync.code.is_some(),
+                                syncing: self.cloud_sync.syncing,
+                                relay_url_input: &self.cloud_sync.relay_url_input,
+                                link_code_input: &self.cloud_sync.link_code_input,
+                                vault_preview: self.cloud_sync.vault_preview.as_deref(),
+                                qr_handle: self.cloud_sync.qr_handle.as_ref(),
+                                status_text: self.cloud_sync.status_text.as_deref(),
+                                show_code: self.cloud_sync.show_code,
+                                raw_code: self.cloud_sync.code.as_deref(),
                             },
                             accent,
                         ),
@@ -5394,6 +5625,46 @@ impl LumeApp {
                 x: None,
                 y: Some(target_y),
             },
+        )
+    }
+
+    fn schedule_debounced_cloud_sync(&mut self) -> Task<Message> {
+        if !self.config.sync_enabled || self.cloud_sync.code.is_none() {
+            return Task::none();
+        }
+        self.cloud_sync.debounce_seq = self.cloud_sync.debounce_seq.wrapping_add(1);
+        let seq = self.cloud_sync.debounce_seq;
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                seq
+            },
+            Message::DebouncedCloudSyncFire,
+        )
+    }
+
+    fn spawn_cloud_sync_task(&mut self, silent: bool) -> Task<Message> {
+        if self.cloud_sync.syncing {
+            return Task::none();
+        }
+        let Some(code) = self.cloud_sync.code.clone() else {
+            return Task::none();
+        };
+        self.cloud_sync.syncing = true;
+        if !silent {
+            self.cloud_sync.status_text = Some("Syncing encrypted playlists...".to_string());
+        }
+        let db_path = self.db_path.clone();
+        Task::perform(
+            async move {
+                let creds = parse_sync_code(&code).map_err(|e| e.to_string())?;
+                let client = CloudSyncClient::new();
+                client
+                    .sync_now_path(&db_path, &creds)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::CloudSyncFinished,
         )
     }
 

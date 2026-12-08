@@ -16,8 +16,8 @@ use lume_core::{
     RepeatMode, ResolvedStream, ShuffleMode, Track, TrackSource,
 };
 use lume_providers::{
-    ScanReport, SpotifyAccountTier, SpotifyCatalogSearchResult, SpotifyUserProfile,
-    YtmCatalogSearchResult,
+    CloudSyncReport, ScanReport, SpotifyAccountTier, SpotifyCatalogSearchResult,
+    SpotifyUserProfile, YtmCatalogSearchResult,
 };
 use lume_storage::{AudioQuality, GlassmorphismMode, LyricsVisualMode, SpotifyTokenSet};
 pub use lume_storage::{PlaylistSort, PlaylistSortField, SortDirection};
@@ -53,6 +53,19 @@ pub struct SpotifySettingsProps<'a> {
     pub logging_in_playback: bool,
     pub pending_mutations: usize,
     pub sync_summary: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudSyncSettingsProps<'a> {
+    pub enabled: bool,
+    pub syncing: bool,
+    pub relay_url_input: &'a str,
+    pub link_code_input: &'a str,
+    pub vault_preview: Option<&'a str>,
+    pub qr_handle: Option<&'a iced::widget::image::Handle>,
+    pub status_text: Option<&'a str>,
+    pub show_code: bool,
+    pub raw_code: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -360,6 +373,18 @@ pub enum Message {
     RemoveLocalFolder(PathBuf),
     RescanLocalFolders,
     LocalScanFinished(Result<(ScanReport, Vec<Track>), String>),
+
+    // Cloud E2EE Playlist Sync (no-login Sync Key / QR)
+    SyncRelayUrlChanged(String),
+    SyncLinkCodeChanged(String),
+    GenerateCloudSyncKey,
+    LinkCloudSyncCode,
+    CopyCloudSyncCode,
+    ToggleShowCloudSyncCode,
+    TriggerCloudSyncNow,
+    DebouncedCloudSyncFire(u64),
+    CloudSyncFinished(Result<CloudSyncReport, String>),
+    UnlinkCloudSync,
 
     // Background platform & audio events
     Audio(AudioEvent),

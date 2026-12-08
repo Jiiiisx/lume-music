@@ -78,14 +78,29 @@ fn now_epoch_s() -> i64 {
         .unwrap_or(0)
 }
 
-fn now_epoch_ms() -> i64 {
+pub(crate) fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
-fn source_parts(source: &TrackSource) -> (&'static str, String) {
+/// Normalizes legacy Unix-second timestamps (`< 10_000_000_000`) to epoch milliseconds.
+pub(crate) fn normalize_epoch_ms(ts: i64) -> i64 {
+    if ts <= 0 {
+        0
+    } else if ts < 10_000_000_000 {
+        ts.saturating_mul(1_000)
+    } else {
+        ts
+    }
+}
+
+pub(crate) fn playlist_track_tombstone_key(playlist_id: &str, track_uid: &str) -> String {
+    format!("{playlist_id}:{track_uid}")
+}
+
+pub(crate) fn source_parts(source: &TrackSource) -> (&'static str, String) {
     match source {
         TrackSource::Spotify { id } => ("spotify", id.clone()),
         TrackSource::YouTubeMusic { video_id } => ("ytm", video_id.clone()),
@@ -120,7 +135,7 @@ fn parse_playlist_origin(origin: &str, source_url: Option<String>) -> PlaylistOr
     }
 }
 
-fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
+pub(crate) fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
     let uid: String = row.get(0)?;
     let source_type: String = row.get(1)?;
     let source_id: String = row.get(2)?;
@@ -157,13 +172,75 @@ impl Database {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(include_str!("schema.sql"))?;
-        Ok(Self { conn })
+        let db = Self { conn };
+        db.ensure_sync_migrations()?;
+        Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(include_str!("schema.sql"))?;
-        Ok(Self { conn })
+        let db = Self { conn };
+        db.ensure_sync_migrations()?;
+        Ok(db)
+    }
+
+    fn ensure_sync_migrations(&self) -> Result<(), StorageError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(playlists)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !cols.iter().any(|c| c == "tracks_updated_at") {
+            self.conn.execute(
+                "ALTER TABLE playlists ADD COLUMN tracks_updated_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            self.conn.execute(
+                "UPDATE playlists SET tracks_updated_at = updated_at WHERE tracks_updated_at = 0",
+                [],
+            )?;
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO sync_state (id, last_revision, last_synced_at, local_dirty) VALUES (1, 0, 0, 0)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_sync_dirty_conn(conn: &Connection) -> Result<(), StorageError> {
+        conn.execute("UPDATE sync_state SET local_dirty = 1 WHERE id = 1", [])?;
+        Ok(())
+    }
+
+    pub(crate) fn record_tombstone_conn(
+        conn: &Connection,
+        entity_type: &str,
+        entity_key: &str,
+        deleted_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        conn.execute(
+            r#"
+            INSERT INTO sync_tombstones (entity_type, entity_key, deleted_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(entity_type, entity_key) DO UPDATE SET
+                deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at)
+            "#,
+            params![entity_type, entity_key, deleted_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_tombstone_conn(
+        conn: &Connection,
+        entity_type: &str,
+        entity_key: &str,
+    ) -> Result<(), StorageError> {
+        conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity_type = ?1 AND entity_key = ?2",
+            params![entity_type, entity_key],
+        )?;
+        Ok(())
     }
 
     pub fn connection(&self) -> &Connection {
@@ -474,14 +551,16 @@ impl Database {
             ));
         }
         let id = Uuid::new_v4().to_string();
-        let now = now_epoch_s();
+        let now_ms = now_epoch_ms();
         self.conn.execute(
             r#"
-            INSERT INTO playlists (id, name, origin, source_url, is_editable, created_at, updated_at)
-            VALUES (?1, ?2, 'local_custom', NULL, 1, ?3, ?3)
+            INSERT INTO playlists (id, name, origin, source_url, is_editable, created_at, updated_at, tracks_updated_at)
+            VALUES (?1, ?2, 'local_custom', NULL, 1, ?3, ?3, ?3)
             "#,
-            params![id, trimmed, now],
+            params![id, trimmed, now_ms],
         )?;
+        Self::clear_tombstone_conn(&self.conn, "playlist", &id)?;
+        Self::mark_sync_dirty_conn(&self.conn)?;
         Ok(Playlist {
             id,
             name: trimmed.to_string(),
@@ -500,15 +579,20 @@ impl Database {
         }
         self.conn.execute(
             "UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
-            params![trimmed, now_epoch_s(), playlist_id],
+            params![trimmed, now_epoch_ms(), playlist_id],
         )?;
+        Self::mark_sync_dirty_conn(&self.conn)?;
         Ok(())
     }
 
     pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), StorageError> {
         self.ensure_playlist_editable(playlist_id)?;
-        self.conn
-            .execute("DELETE FROM playlists WHERE id = ?1", [playlist_id])?;
+        let now_ms = now_epoch_ms();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM playlists WHERE id = ?1", [playlist_id])?;
+        Self::record_tombstone_conn(&tx, "playlist", playlist_id, now_ms)?;
+        Self::mark_sync_dirty_conn(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -537,18 +621,28 @@ impl Database {
         track_uid: &str,
     ) -> Result<(), StorageError> {
         self.ensure_playlist_editable(playlist_id)?;
+        let now_ms = now_epoch_ms();
         let next_pos: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
             [playlist_id],
             |r| r.get(0),
         )?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             r#"
             INSERT INTO playlist_tracks (playlist_id, track_uid, position, added_at)
             VALUES (?1, ?2, ?3, ?4)
             "#,
-            params![playlist_id, track_uid, next_pos, now_epoch_s()],
+            params![playlist_id, track_uid, next_pos, now_ms],
         )?;
+        tx.execute(
+            "UPDATE playlists SET updated_at = MAX(updated_at, ?1), tracks_updated_at = MAX(tracks_updated_at, ?1) WHERE id = ?2",
+            params![now_ms, playlist_id],
+        )?;
+        let tb_key = playlist_track_tombstone_key(playlist_id, track_uid);
+        Self::clear_tombstone_conn(&tx, "playlist_track", &tb_key)?;
+        Self::mark_sync_dirty_conn(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -558,7 +652,15 @@ impl Database {
         position: usize,
     ) -> Result<(), StorageError> {
         self.ensure_playlist_editable(playlist_id)?;
+        let now_ms = now_epoch_ms();
         let tx = self.conn.unchecked_transaction()?;
+        let removed_uid: Option<String> = tx
+            .query_row(
+                "SELECT track_uid FROM playlist_tracks WHERE playlist_id = ?1 AND position = ?2",
+                params![playlist_id, position as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
         tx.execute(
             "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND position = ?2",
             params![playlist_id, position as i64],
@@ -567,6 +669,22 @@ impl Database {
             "UPDATE playlist_tracks SET position = position - 1 WHERE playlist_id = ?1 AND position > ?2",
             params![playlist_id, position as i64],
         )?;
+        tx.execute(
+            "UPDATE playlists SET updated_at = MAX(updated_at, ?1), tracks_updated_at = MAX(tracks_updated_at, ?1) WHERE id = ?2",
+            params![now_ms, playlist_id],
+        )?;
+        if let Some(uid) = removed_uid {
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?1 AND track_uid = ?2",
+                params![playlist_id, uid],
+                |r| r.get(0),
+            )?;
+            if remaining == 0 {
+                let tb_key = playlist_track_tombstone_key(playlist_id, &uid);
+                Self::record_tombstone_conn(&tx, "playlist_track", &tb_key, now_ms)?;
+            }
+        }
+        Self::mark_sync_dirty_conn(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -598,6 +716,7 @@ impl Database {
         let moved = row_ids.remove(from_pos);
         row_ids.insert(to_pos, moved);
 
+        let now_ms = now_epoch_ms();
         let tx = self.conn.unchecked_transaction()?;
         for (pos, row_id) in row_ids.into_iter().enumerate() {
             tx.execute(
@@ -605,6 +724,11 @@ impl Database {
                 params![pos as i64, row_id],
             )?;
         }
+        tx.execute(
+            "UPDATE playlists SET updated_at = MAX(updated_at, ?1), tracks_updated_at = MAX(tracks_updated_at, ?1) WHERE id = ?2",
+            params![now_ms, playlist_id],
+        )?;
+        Self::mark_sync_dirty_conn(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -618,19 +742,20 @@ impl Database {
         for track in tracks {
             self.upsert_track(track, None)?;
         }
-        let now = now_epoch_s();
+        let now_ms = now_epoch_ms();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             r#"
-            INSERT INTO playlists (id, name, origin, source_url, is_editable, created_at, updated_at)
-            VALUES (?1, ?2, 'spotify_synced', NULL, 0, ?3, ?3)
+            INSERT INTO playlists (id, name, origin, source_url, is_editable, created_at, updated_at, tracks_updated_at)
+            VALUES (?1, ?2, 'spotify_synced', NULL, 0, ?3, ?3, ?3)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 origin = 'spotify_synced',
                 is_editable = 0,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                tracks_updated_at = excluded.tracks_updated_at
             "#,
-            params![id, name, now],
+            params![id, name, now_ms],
         )?;
         tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", [id])?;
         for (pos, track) in tracks.iter().enumerate() {
@@ -639,9 +764,11 @@ impl Database {
                 INSERT INTO playlist_tracks (playlist_id, track_uid, position, added_at)
                 VALUES (?1, ?2, ?3, ?4)
                 "#,
-                params![id, track.uid, pos as i64, now],
+                params![id, track.uid, pos as i64, now_ms],
             )?;
         }
+        Self::clear_tombstone_conn(&tx, "playlist", id)?;
+        Self::mark_sync_dirty_conn(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -672,20 +799,21 @@ impl Database {
             .optional()?;
 
         let id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let now = now_epoch_s();
+        let now_ms = now_epoch_ms();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             r#"
-            INSERT INTO playlists (id, name, origin, source_url, is_editable, created_at, updated_at)
-            VALUES (?1, ?2, 'spotify_imported', ?3, 1, ?4, ?4)
+            INSERT INTO playlists (id, name, origin, source_url, is_editable, created_at, updated_at, tracks_updated_at)
+            VALUES (?1, ?2, 'spotify_imported', ?3, 1, ?4, ?4, ?4)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 source_url = excluded.source_url,
                 origin = 'spotify_imported',
                 is_editable = 1,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                tracks_updated_at = excluded.tracks_updated_at
             "#,
-            params![id, final_name, source_url, now],
+            params![id, final_name, source_url, now_ms],
         )?;
         tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", [&id])?;
         for (pos, track) in tracks.iter().enumerate() {
@@ -694,9 +822,11 @@ impl Database {
                 INSERT INTO playlist_tracks (playlist_id, track_uid, position, added_at)
                 VALUES (?1, ?2, ?3, ?4)
                 "#,
-                params![id, track.uid, pos as i64, now],
+                params![id, track.uid, pos as i64, now_ms],
             )?;
         }
+        Self::clear_tombstone_conn(&tx, "playlist", &id)?;
+        Self::mark_sync_dirty_conn(&tx)?;
         tx.commit()?;
 
         Ok(Playlist {
@@ -736,20 +866,21 @@ impl Database {
 
         let updated_existing = existing_id.is_some();
         let id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let now = now_epoch_s();
+        let now_ms = now_epoch_ms();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             r#"
-            INSERT INTO playlists (id, name, origin, source_url, is_editable, created_at, updated_at)
-            VALUES (?1, ?2, 'youtube_imported', ?3, 1, ?4, ?4)
+            INSERT INTO playlists (id, name, origin, source_url, is_editable, created_at, updated_at, tracks_updated_at)
+            VALUES (?1, ?2, 'youtube_imported', ?3, 1, ?4, ?4, ?4)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 source_url = excluded.source_url,
                 origin = 'youtube_imported',
                 is_editable = 1,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                tracks_updated_at = excluded.tracks_updated_at
             "#,
-            params![id, final_name, source_url, now],
+            params![id, final_name, source_url, now_ms],
         )?;
         tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", [&id])?;
         for (pos, track) in tracks.iter().enumerate() {
@@ -758,9 +889,11 @@ impl Database {
                 INSERT INTO playlist_tracks (playlist_id, track_uid, position, added_at)
                 VALUES (?1, ?2, ?3, ?4)
                 "#,
-                params![id, track.uid, pos as i64, now],
+                params![id, track.uid, pos as i64, now_ms],
             )?;
         }
+        Self::clear_tombstone_conn(&tx, "playlist", &id)?;
+        Self::mark_sync_dirty_conn(&tx)?;
         tx.commit()?;
 
         Ok((
@@ -788,13 +921,18 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
+        let now_ms = now_epoch_ms();
         let mut removed = 0usize;
         for id in existing {
             if !keep_ids.contains(&id) {
                 self.conn
                     .execute("DELETE FROM playlists WHERE id = ?1", [&id])?;
+                Self::record_tombstone_conn(&self.conn, "playlist", &id, now_ms)?;
                 removed += 1;
             }
+        }
+        if removed > 0 {
+            Self::mark_sync_dirty_conn(&self.conn)?;
         }
         Ok(removed)
     }

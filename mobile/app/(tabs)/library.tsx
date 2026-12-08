@@ -83,6 +83,7 @@ export default function LibraryScreen() {
     downloadPlaylistOffline,
     toggleLikeTrack,
     refreshLibraryState,
+    scheduleCloudPlaylistSync,
     openTrackMenu,
     notifyOffline,
   } = usePlayer();
@@ -287,6 +288,7 @@ export default function LibraryScreen() {
         : await LumeCore.importSpotifyPlaylistUrl(trimmed);
       setImportUrl('');
       await loadLibrary();
+      scheduleCloudPlaylistSync();
       Alert.alert('Import Berhasil', `Playlist "${pl.name}" (${pl.track_count} lagu) tersimpan.`);
     } catch (err) {
       Alert.alert('Import Gagal', err instanceof Error ? err.message : String(err));
@@ -322,6 +324,7 @@ export default function LibraryScreen() {
         totalTracks += pl.track_count;
       }
       await loadLibrary();
+      scheduleCloudPlaylistSync();
       Alert.alert(
         'Import CSV Berhasil',
         `${importedNames.length} playlist (${totalTracks} lagu total):\n${importedNames.join(', ')}`
@@ -404,6 +407,7 @@ export default function LibraryScreen() {
     setNewPlaylistName('');
     setShowCreateModal(false);
     await loadLibrary();
+    scheduleCloudPlaylistSync();
   };
 
   const handleRenamePlaylist = async () => {
@@ -414,6 +418,7 @@ export default function LibraryScreen() {
     setSelectedPlaylist({ ...selectedPlaylist, name: trimmed });
     setRenaming(false);
     await loadLibrary();
+    scheduleCloudPlaylistSync();
   };
 
   const handleDeletePlaylist = (pl: Playlist) => {
@@ -427,6 +432,7 @@ export default function LibraryScreen() {
           setActiveView('main');
           setSelectedPlaylist(null);
           await loadLibrary();
+          scheduleCloudPlaylistSync();
         },
       },
     ]);
@@ -574,6 +580,7 @@ export default function LibraryScreen() {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     try {
       await LumeCore.reorderPlaylistTrack(selectedPlaylist.id, fromPos, toPos);
+      scheduleCloudPlaylistSync();
     } catch (err) {
       setSelectedTracks(prev);
       Alert.alert('Gagal Mengubah Urutan', err instanceof Error ? err.message : String(err));
@@ -593,6 +600,7 @@ export default function LibraryScreen() {
             const updated = await LumeCore.getPlaylistTracks(selectedPlaylist.id);
             setSelectedTracks(updated);
             await refreshLibraryState();
+            scheduleCloudPlaylistSync();
           } catch (err) {
             Alert.alert('Gagal', err instanceof Error ? err.message : String(err));
           }

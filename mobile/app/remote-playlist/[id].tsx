@@ -34,6 +34,7 @@ export default function RemotePlaylistScreen() {
     downloadPlaylistOffline,
     toggleLikeTrack,
     refreshLibraryState,
+    scheduleCloudPlaylistSync,
   } = usePlayer();
 
   const [detail, setDetail] = useState<RemotePlaylistDetail | null>(null);
@@ -87,6 +88,7 @@ export default function RemotePlaylistScreen() {
           ? await LumeCore.importSpotifyPlaylistUrl(detail.source_url)
           : await LumeCore.importYtmPlaylistUrl(detail.id);
       await refreshLibraryState();
+      scheduleCloudPlaylistSync();
       Alert.alert(
         'Tersimpan',
         `Playlist "${saved.name}" (${saved.track_count} lagu) masuk ke Library.`

@@ -40,6 +40,14 @@
           "microphonePermission": false
         }
       ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Lume Music memerlukan kamera untuk memindai QR Code Sync Key dari Desktop.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ],
       "expo-secure-store",
       "expo-web-browser"
     ]

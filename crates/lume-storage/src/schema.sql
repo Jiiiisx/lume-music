@@ -104,3 +104,17 @@ CREATE TABLE IF NOT EXISTS offline_tracks (
     downloaded_at INTEGER NOT NULL,
     FOREIGN KEY (track_uid) REFERENCES tracks(uid) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+    entity_type TEXT NOT NULL,
+    entity_key TEXT NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    PRIMARY KEY (entity_type, entity_key)
+);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_revision INTEGER NOT NULL DEFAULT 0,
+    last_synced_at INTEGER NOT NULL DEFAULT 0,
+    local_dirty INTEGER NOT NULL DEFAULT 0
+);

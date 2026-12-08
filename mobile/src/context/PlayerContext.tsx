@@ -14,10 +14,12 @@ import { File as ExpoFile, Paths } from 'expo-file-system';
 import * as Haptics from 'expo-haptics';
 import * as SecureStore from 'expo-secure-store';
 import { LumeCore } from '../../modules/lume-core';
+import { runCloudPlaylistSync } from '../services/cloudSync';
 import {
   DEFAULT_PALETTE,
   isTrackPlayableOffline,
   type AudioQuality,
+  type CloudSyncReportDto,
   type DynamicPaletteDto,
   type LyricsData,
   type NetworkConnectionType,
@@ -210,6 +212,8 @@ interface PlayerContextValue {
   toggleLikeCurrent: () => Promise<void>;
   toggleLikeTrack: (track: Track) => Promise<boolean>;
   refreshLibraryState: () => Promise<void>;
+  syncCloudPlaylistsNow: (silent?: boolean) => Promise<CloudSyncReportDto | null>;
+  scheduleCloudPlaylistSync: () => void;
   downloadOffline: (track: Track) => Promise<void>;
   downloadPlaylistOffline: (playlistName: string, tracks: Track[]) => Promise<void>;
   cancelBatchDownload: () => void;
@@ -528,6 +532,39 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       // Non-fatal on cold start.
     }
   }, []);
+
+  const cloudSyncDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const syncCloudPlaylistsNow = useCallback(
+    async (silent = true): Promise<CloudSyncReportDto | null> => {
+      if (!LumeCore.isAvailable() || isOfflineModeRef.current) {
+        return null;
+      }
+      try {
+        const report = await runCloudPlaylistSync();
+        if (report?.local_changed) {
+          await refreshLibraryState();
+        }
+        return report;
+      } catch (err) {
+        if (!silent) {
+          throw err;
+        }
+        return null;
+      }
+    },
+    [refreshLibraryState]
+  );
+
+  const scheduleCloudPlaylistSync = useCallback(() => {
+    if (cloudSyncDebounceRef.current) {
+      clearTimeout(cloudSyncDebounceRef.current);
+    }
+    cloudSyncDebounceRef.current = setTimeout(() => {
+      cloudSyncDebounceRef.current = null;
+      void syncCloudPlaylistsNow(true);
+    }, 3000);
+  }, [syncCloudPlaylistsNow]);
 
   const setDynamicThemeEnabled = useCallback(
     async (enabled: boolean) => {
@@ -1230,18 +1267,27 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'background' || state === 'inactive') {
         persistSessionNow();
-      } else if (
-        state === 'active' &&
-        !isOfflineModeRef.current &&
-        missingOfflineCoverCountRef.current > 0
-      ) {
-        void backfillOfflineCoversNow(true);
+      } else if (state === 'active' && !isOfflineModeRef.current) {
+        void syncCloudPlaylistsNow(true);
+        if (missingOfflineCoverCountRef.current > 0) {
+          void backfillOfflineCoversNow(true);
+        }
       }
     });
+
+    const initialSyncTimer = setTimeout(() => {
+      if (mounted && !isOfflineModeRef.current) {
+        void syncCloudPlaylistsNow(true);
+      }
+    }, 1500);
 
     return () => {
       mounted = false;
       clearTimeout(backfillTimer);
+      clearTimeout(initialSyncTimer);
+      if (cloudSyncDebounceRef.current) {
+        clearTimeout(cloudSyncDebounceRef.current);
+      }
       if (offlineNoticeTimerRef.current) {
         clearTimeout(offlineNoticeTimerRef.current);
       }
@@ -1261,6 +1307,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     previousTrack,
     refreshLibraryState,
     refreshOfflineCache,
+    syncCloudPlaylistsNow,
     updateDynamicPalette,
   ]);
 
@@ -1270,6 +1317,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     if (!isOfflineMode) {
       offlineSmartWarnedRef.current = false;
       clearOfflineNotice();
+      void syncCloudPlaylistsNow(true);
       if (missingOfflineCoverCountRef.current > 0) {
         void backfillOfflineCoversNow(true);
       }
@@ -1947,6 +1995,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       toggleLikeCurrent,
       toggleLikeTrack,
       refreshLibraryState,
+      syncCloudPlaylistsNow,
+      scheduleCloudPlaylistSync,
       downloadOffline,
       downloadPlaylistOffline,
       cancelBatchDownload,
@@ -2023,6 +2073,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       toggleLikeCurrent,
       toggleLikeTrack,
       refreshLibraryState,
+      syncCloudPlaylistsNow,
+      scheduleCloudPlaylistSync,
       downloadOffline,
       downloadPlaylistOffline,
       cancelBatchDownload,

@@ -23,6 +23,7 @@ license = "MIT"
 authors = ["Lume Music"]
 
 [workspace.dependencies]
+aes-gcm = "0.10"
 async-trait = "0.1"
 base64 = "0.22"
 bytemuck = { version = "1", features = ["derive"] }
@@ -32,6 +33,7 @@ image = "0.25"
 librespot-core = "0.8"
 librespot-playback = { version = "0.8", default-features = false, features = ["native-tls"] }
 lofty = "0.25"
+qrcode = "0.14"
 rand = "0.10"
 raw-window-handle = "0.6"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "query", "charset", "http2", "system-proxy"] }

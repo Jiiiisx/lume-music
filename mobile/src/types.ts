@@ -186,6 +186,23 @@ export interface SpotifySyncSummaryDto {
   playlist_count: number;
 }
 
+export interface ParsedSyncCodeDto {
+  relay_url: string;
+  vault_id_preview: string;
+}
+
+export interface CloudSyncReportDto {
+  revision: number;
+  synced_at_ms: number;
+  pulled: boolean;
+  pushed: boolean;
+  playlists_added: number;
+  playlists_updated: number;
+  playlists_deleted: number;
+  tracks_upserted: number;
+  local_changed: boolean;
+}
+
 export interface HealthCheckDto {
   version: string;
   target_os: string;
