@@ -22,8 +22,8 @@ use lume_providers::{
     generate_smart_shuffle_recommendations, generate_sync_code, import_spotify_playlist_url,
     is_unvalidated_legacy_lrc_red, login_spotify_playback, login_spotify_web_api,
     needs_spotify_album_artwork, parse_exportify_csv, parse_lrc, parse_sync_code, parse_ttml,
-    read_embedded_lyrics, resolve_spotify_to_ytm_video_id, CloudSyncClient, LocalProvider,
-    LrclibClient, LyricsPlusClient, SpotifyAccountTier, SpotifyApiError,
+    read_embedded_lyrics, resolve_spotify_to_ytm_video_id, CloudSyncClient, CloudSyncMode,
+    LocalProvider, LrclibClient, LyricsPlusClient, SpotifyAccountTier, SpotifyApiError,
     SpotifyCatalogSearchResult, SpotifyUserProfile, SpotifyWebClient, YouTubeMusicProvider,
     SPOTIFY_PLAYBACK_CLIENT_ID,
 };
@@ -3384,29 +3384,10 @@ impl LumeApp {
                 }
             }
             Message::LinkCloudSyncCode => {
-                let raw = self.cloud_sync.link_code_input.trim().to_string();
-                match parse_sync_code(&raw) {
-                    Ok(creds) => {
-                        let info = creds.summary();
-                        self.cloud_sync.relay_url_input = info.relay_url.clone();
-                        self.cloud_sync.vault_preview = Some(info.vault_id_preview);
-                        self.cloud_sync.qr_handle = render_sync_qr_handle(&raw);
-                        self.cloud_sync.code = Some(raw.clone());
-                        self.cloud_sync.link_code_input.clear();
-                        self.config.sync_enabled = true;
-                        self.config.sync_relay_url = Some(info.relay_url);
-                        let _ = self.config.save(&self.config_path);
-                        self.tokens.cloud_sync_code = Some(raw.clone());
-                        let _ = self.token_store.save_cloud_sync_code(Some(raw));
-                        self.cloud_sync.status_text =
-                            Some("Sync Code linked — syncing playlists...".to_string());
-                        return self.spawn_cloud_sync_task(false);
-                    }
-                    Err(err) => {
-                        self.cloud_sync.status_text = Some(format!("Invalid Sync Code: {err}"));
-                        self.status_toast = Some(format!("Invalid Sync Code: {err}"));
-                    }
-                }
+                return self.link_cloud_sync_code(CloudSyncMode::Merge);
+            }
+            Message::LinkCloudSyncCodeReplace => {
+                return self.link_cloud_sync_code(CloudSyncMode::PullReplace);
             }
             Message::CopyCloudSyncCode => {
                 if let Some(code) = self.cloud_sync.code.clone() {
@@ -3419,7 +3400,17 @@ impl LumeApp {
             }
             Message::TriggerCloudSyncNow => {
                 if self.cloud_sync.code.is_some() {
-                    return self.spawn_cloud_sync_task(false);
+                    return self.spawn_cloud_sync_task_with_mode(false, CloudSyncMode::Merge);
+                }
+            }
+            Message::TriggerCloudSyncForcePush => {
+                if self.cloud_sync.code.is_some() {
+                    return self.spawn_cloud_sync_task_with_mode(false, CloudSyncMode::ForcePush);
+                }
+            }
+            Message::TriggerCloudSyncPullReplace => {
+                if self.cloud_sync.code.is_some() {
+                    return self.spawn_cloud_sync_task_with_mode(false, CloudSyncMode::PullReplace);
                 }
             }
             Message::DebouncedCloudSyncFire(seq) => {
@@ -5643,7 +5634,46 @@ impl LumeApp {
         )
     }
 
+    fn link_cloud_sync_code(&mut self, mode: CloudSyncMode) -> Task<Message> {
+        let raw = self.cloud_sync.link_code_input.trim().to_string();
+        match parse_sync_code(&raw) {
+            Ok(creds) => {
+                let info = creds.summary();
+                self.cloud_sync.relay_url_input = info.relay_url.clone();
+                self.cloud_sync.vault_preview = Some(info.vault_id_preview);
+                self.cloud_sync.qr_handle = render_sync_qr_handle(&raw);
+                self.cloud_sync.code = Some(raw.clone());
+                self.cloud_sync.link_code_input.clear();
+                self.config.sync_enabled = true;
+                self.config.sync_relay_url = Some(info.relay_url);
+                let _ = self.config.save(&self.config_path);
+                self.tokens.cloud_sync_code = Some(raw.clone());
+                let _ = self.token_store.save_cloud_sync_code(Some(raw));
+                self.cloud_sync.status_text = Some(match mode {
+                    CloudSyncMode::PullReplace => {
+                        "Sync Code linked — replacing local playlists from cloud...".to_string()
+                    }
+                    _ => "Sync Code linked — syncing playlists...".to_string(),
+                });
+                self.spawn_cloud_sync_task_with_mode(false, mode)
+            }
+            Err(err) => {
+                self.cloud_sync.status_text = Some(format!("Invalid Sync Code: {err}"));
+                self.status_toast = Some(format!("Invalid Sync Code: {err}"));
+                Task::none()
+            }
+        }
+    }
+
     fn spawn_cloud_sync_task(&mut self, silent: bool) -> Task<Message> {
+        self.spawn_cloud_sync_task_with_mode(silent, CloudSyncMode::Merge)
+    }
+
+    fn spawn_cloud_sync_task_with_mode(
+        &mut self,
+        silent: bool,
+        mode: CloudSyncMode,
+    ) -> Task<Message> {
         if self.cloud_sync.syncing {
             return Task::none();
         }
@@ -5652,7 +5682,14 @@ impl LumeApp {
         };
         self.cloud_sync.syncing = true;
         if !silent {
-            self.cloud_sync.status_text = Some("Syncing encrypted playlists...".to_string());
+            self.cloud_sync.status_text = Some(
+                match mode {
+                    CloudSyncMode::Merge => "Syncing encrypted playlists...",
+                    CloudSyncMode::PullReplace => "Replacing local playlists from cloud...",
+                    CloudSyncMode::ForcePush => "Overwriting cloud vault with PC playlists...",
+                }
+                .to_string(),
+            );
         }
         let db_path = self.db_path.clone();
         Task::perform(
@@ -5660,7 +5697,7 @@ impl LumeApp {
                 let creds = parse_sync_code(&code).map_err(|e| e.to_string())?;
                 let client = CloudSyncClient::new();
                 client
-                    .sync_now_path(&db_path, &creds)
+                    .sync_with_mode_path(&db_path, &creds, mode)
                     .await
                     .map_err(|e| e.to_string())
             },

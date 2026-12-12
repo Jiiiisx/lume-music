@@ -544,6 +544,18 @@ pub fn view_settings<'a>(
             ]
             .spacing(8)
             .wrap(),
+            row![
+                button(text("Overwrite Cloud (Use PC)").size(11).font(FONT_MEDIUM))
+                    .padding([6, 12])
+                    .style(glass_button_style(false, accent))
+                    .on_press(Message::TriggerCloudSyncForcePush),
+                button(text("Follow Cloud (Replace PC)").size(11).font(FONT_MEDIUM))
+                    .padding([6, 12])
+                    .style(glass_button_style(false, accent))
+                    .on_press(Message::TriggerCloudSyncPullReplace),
+            ]
+            .spacing(8)
+            .wrap(),
         ]
         .spacing(10)
         .width(Length::Fill);
@@ -610,16 +622,20 @@ pub fn view_settings<'a>(
                     button(
                         row![
                             icon_link(12.0, ICON_LIGHT),
-                            text("Link Code").size(12).font(FONT_MEDIUM),
+                            text("Link & Merge").size(12).font(FONT_MEDIUM),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
                     )
-                    .padding([9, 16])
+                    .padding([9, 14])
                     .style(glass_button_style(false, accent))
                     .on_press(Message::LinkCloudSyncCode),
+                    button(text("Link & Follow Cloud").size(12).font(FONT_MEDIUM))
+                        .padding([9, 14])
+                        .style(glass_button_style(false, accent))
+                        .on_press(Message::LinkCloudSyncCodeReplace),
                 ]
-                .spacing(10)
+                .spacing(8)
                 .align_y(Alignment::Center),
             );
 

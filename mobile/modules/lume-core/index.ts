@@ -83,6 +83,7 @@ interface NativeLumeCoreModule {
   generateSyncCode?(relayUrl: string): Promise<string>;
   parseSyncCode?(syncCode: string): Promise<string>;
   syncPlaylistsCloud?(syncCode: string): Promise<string>;
+  syncPlaylistsCloudWithMode?(syncCode: string, mode: string): Promise<string>;
   setKeepScreenAwake(enabled: boolean): void;
   showAudioRoutePicker(): void;
   enableRemoteTrackCommands(): void;
@@ -395,8 +396,24 @@ export const LumeCore = {
     return JSON.parse(await mod.parseSyncCode(syncCode)) as ParsedSyncCodeDto;
   },
 
-  async syncPlaylistsCloud(syncCode: string): Promise<CloudSyncReportDto> {
+  async syncPlaylistsCloud(
+    syncCode: string,
+    mode: 'merge' | 'pull_replace' | 'force_push' = 'merge'
+  ): Promise<CloudSyncReportDto> {
     const mod = ensureNative();
+    if (mode !== 'merge') {
+      if (!mod.syncPlaylistsCloudWithMode) {
+        throw new Error('Mode sync ini membutuhkan build iOS .ipa terbaru.');
+      }
+      return JSON.parse(
+        await mod.syncPlaylistsCloudWithMode(syncCode, mode)
+      ) as CloudSyncReportDto;
+    }
+    if (mod.syncPlaylistsCloudWithMode) {
+      return JSON.parse(
+        await mod.syncPlaylistsCloudWithMode(syncCode, 'merge')
+      ) as CloudSyncReportDto;
+    }
     if (!mod.syncPlaylistsCloud) {
       throw new Error('Cloud Sync membutuhkan build iOS .ipa terbaru.');
     }

@@ -35,6 +35,7 @@ import { LumeTheme } from '../src/theme';
 import {
   formatBytes,
   type AudioQuality,
+  type CloudSyncMode,
   type HealthCheckDto,
   type ParsedSyncCodeDto,
 } from '../src/types';
@@ -106,21 +107,23 @@ export default function SettingsModal() {
     })();
   }, []);
 
-  const handlePairSyncCode = async (rawCode: string) => {
-    const trimmed = rawCode.trim();
-    if (!trimmed) {
-      Alert.alert('Cloud Sync', 'Tempel Sync Code dari Lume Music Desktop terlebih dahulu.');
-      return;
-    }
-    setBusy('Menghubungkan & menyinkronkan playlist...');
+  const completePairing = async (
+    trimmed: string,
+    mode: CloudSyncMode
+  ) => {
+    setBusy(
+      mode === 'pull_replace'
+        ? 'Menyamakan playlist iPhone mengikuti PC/Cloud...'
+        : 'Menghubungkan & menggabungkan playlist...'
+    );
     try {
       const parsed = await saveSyncCode(trimmed);
       setSyncInfo(parsed);
       setSyncCodeInput('');
       if (!isOfflineMode) {
-        const report = await syncCloudPlaylistsNow(false);
+        const report = await syncCloudPlaylistsNow(false, mode);
         if (report) {
-          const summary = formatSyncSummary(report);
+          const summary = formatSyncSummary(report, mode);
           setSyncStatusText(summary);
           Alert.alert('Cloud Sync Aktif', summary);
         }
@@ -135,23 +138,94 @@ export default function SettingsModal() {
     }
   };
 
-  const handleSyncCloudNow = async () => {
+  const handlePairSyncCode = async (rawCode: string) => {
+    const trimmed = rawCode.trim();
+    if (!trimmed) {
+      Alert.alert('Cloud Sync', 'Tempel Sync Code dari Lume Music Desktop terlebih dahulu.');
+      return;
+    }
+    try {
+      await LumeCore.parseSyncCode(trimmed);
+    } catch (err) {
+      Alert.alert('Sync Code Tidak Valid', err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (isOfflineMode) {
+      await completePairing(trimmed, 'merge');
+      return;
+    }
+    Alert.alert(
+      'Pilih Mode Sinkronisasi Awal',
+      'Ingin menyamakan daftar playlist iPhone agar 100% mengikuti PC/Cloud, atau menggabungkannya?\n\nFile lagu offline yang sudah diunduh di iPhone tetap 100% aman.',
+      [
+        {
+          text: 'Ikuti PC / Cloud (Disarankan)',
+          onPress: () => void completePairing(trimmed, 'pull_replace'),
+        },
+        {
+          text: 'Gabungkan (Smart Merge)',
+          onPress: () => void completePairing(trimmed, 'merge'),
+        },
+        { text: 'Batal', style: 'cancel' },
+      ]
+    );
+  };
+
+  const handleSyncCloudWithMode = async (mode: CloudSyncMode) => {
     if (isOfflineMode) {
       notifyOffline('Hubungkan internet untuk menyinkronkan playlist cloud.');
       return;
     }
-    setBusy('Menyinkronkan playlist terenkripsi...');
+    setBusy(
+      mode === 'pull_replace'
+        ? 'Menyamakan playlist iPhone mengikuti Cloud...'
+        : mode === 'force_push'
+          ? 'Menimpa Cloud dengan playlist perangkat ini...'
+          : 'Menyinkronkan playlist terenkripsi...'
+    );
     try {
-      const report = await syncCloudPlaylistsNow(false);
+      const report = await syncCloudPlaylistsNow(false, mode);
       if (report) {
-        const summary = formatSyncSummary(report);
+        const summary = formatSyncSummary(report, mode);
         setSyncStatusText(summary);
+        if (mode !== 'merge') {
+          Alert.alert('Sinkronisasi Selesai', summary);
+        }
       }
     } catch (err) {
       Alert.alert('Cloud Sync Gagal', err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(null);
     }
+  };
+
+  const handleConfirmPullReplace = () => {
+    Alert.alert(
+      'Ikuti PC / Cloud?',
+      'Daftar playlist di iPhone akan diganti agar 100% identik dengan PC/Cloud (menghapus duplikat atau playlist lama di iPhone).\n\nSemua lagu offline yang sudah diunduh tetap aman.',
+      [
+        { text: 'Batal', style: 'cancel' },
+        {
+          text: 'Ikuti Cloud',
+          onPress: () => void handleSyncCloudWithMode('pull_replace'),
+        },
+      ]
+    );
+  };
+
+  const handleConfirmForcePush = () => {
+    Alert.alert(
+      'Timpa Cloud dari iPhone?',
+      'Seluruh daftar playlist di Cloud akan diganti mengikuti daftar playlist iPhone saat ini. Perangkat lain akan ikut menyesuaikan saat sync berikutnya.',
+      [
+        { text: 'Batal', style: 'cancel' },
+        {
+          text: 'Timpa Cloud',
+          style: 'destructive',
+          onPress: () => void handleSyncCloudWithMode('force_push'),
+        },
+      ]
+    );
   };
 
   const handleUnlinkCloudSync = () => {
@@ -291,7 +365,7 @@ export default function SettingsModal() {
                 )}
                 <View style={styles.btnRow}>
                   <Pressable
-                    onPress={() => void handleSyncCloudNow()}
+                    onPress={() => void handleSyncCloudWithMode('merge')}
                     style={[styles.btn, { flex: 1, backgroundColor: '#FFFFFF' }]}
                   >
                     <Text style={styles.btnTextDark}>Sync Now</Text>
@@ -301,6 +375,22 @@ export default function SettingsModal() {
                   </Pressable>
                   <Pressable onPress={handleUnlinkCloudSync} style={styles.dangerIconBtn}>
                     <Ionicons name="unlink-outline" size={18} color={LumeTheme.rose} />
+                  </Pressable>
+                </View>
+                <View style={styles.btnRow}>
+                  <Pressable
+                    onPress={handleConfirmPullReplace}
+                    style={[styles.btn, styles.ghostBtn, { flex: 1, flexDirection: 'row', gap: 6 }]}
+                  >
+                    <Ionicons name="cloud-download-outline" size={15} color="#FFFFFF" />
+                    <Text style={styles.btnTextWhite}>Ikuti Cloud</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={handleConfirmForcePush}
+                    style={[styles.btn, styles.ghostBtn, { flex: 1, flexDirection: 'row', gap: 6 }]}
+                  >
+                    <Ionicons name="cloud-upload-outline" size={15} color="#FFFFFF" />
+                    <Text style={styles.btnTextWhite}>Timpa Cloud</Text>
                   </Pressable>
                 </View>
               </>

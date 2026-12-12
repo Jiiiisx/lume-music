@@ -2109,12 +2109,26 @@ impl LumeMobileCore {
     /// Runs a full bidirectional E2EE cloud playlist sync (`GET -> decrypt -> merge -> encrypt -> PUT`)
     /// using an independent WAL SQLite handle so UI/playback queries are never blocked during network I/O.
     pub fn sync_playlists_cloud_json(&self, sync_code: String) -> Result<String, LumeFfiError> {
+        self.sync_playlists_cloud_with_mode_json(sync_code, "merge".to_string())
+    }
+
+    /// Runs an E2EE cloud playlist sync with explicit reconciliation mode:
+    /// - `"merge"` (default bidirectional sync with Smart Auto-Dedup)
+    /// - `"pull_replace"` (replace local playlists from cloud 1:1, keeping offline audio intact)
+    /// - `"force_push"` (overwrite cloud vault from this device's playlists)
+    pub fn sync_playlists_cloud_with_mode_json(
+        &self,
+        sync_code: String,
+        mode: String,
+    ) -> Result<String, LumeFfiError> {
         let creds = lume_providers::parse_sync_code(&sync_code)
+            .map_err(|e| LumeFfiError::invalid(e.to_string()))?;
+        let parsed_mode = lume_providers::CloudSyncMode::parse_str(&mode)
             .map_err(|e| LumeFfiError::invalid(e.to_string()))?;
         let client = lume_providers::CloudSyncClient::new();
         let report = self
             .runtime
-            .block_on(client.sync_now_path(&self.db_path, &creds))
+            .block_on(client.sync_with_mode_path(&self.db_path, &creds, parsed_mode))
             .map_err(|e| LumeFfiError::network(e.to_string()))?;
         to_json(&report)
     }

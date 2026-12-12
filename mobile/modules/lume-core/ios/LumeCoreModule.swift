@@ -572,5 +572,11 @@ public class LumeCoreModule: Module {
         try core.syncPlaylistsCloudJson(syncCode: syncCode)
       }
     }
+
+    AsyncFunction("syncPlaylistsCloudWithMode") { (syncCode: String, mode: String, promise: Promise) in
+      self.runAsync(promise) { core in
+        try core.syncPlaylistsCloudWithModeJson(syncCode: syncCode, mode: mode)
+      }
+    }
   }
 }

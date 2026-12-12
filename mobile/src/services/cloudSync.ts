@@ -1,6 +1,6 @@
 import * as SecureStore from 'expo-secure-store';
 import { LumeCore } from '../../modules/lume-core';
-import type { CloudSyncReportDto, ParsedSyncCodeDto } from '../types';
+import type { CloudSyncMode, CloudSyncReportDto, ParsedSyncCodeDto } from '../types';
 
 const SYNC_CODE_STORAGE_KEY = 'lume.cloud_sync.code.v1';
 const SYNC_META_STORAGE_KEY = 'lume.cloud_sync.meta.v1';
@@ -52,20 +52,27 @@ export async function saveSyncMeta(meta: StoredSyncMeta): Promise<void> {
   }
 }
 
-export function formatSyncSummary(report: CloudSyncReportDto): string {
+export function formatSyncSummary(
+  report: CloudSyncReportDto,
+  mode: CloudSyncMode = 'merge'
+): string {
   const parts: string[] = [];
   if (report.playlists_added > 0) parts.push(`+${report.playlists_added} playlist`);
   if (report.playlists_updated > 0) parts.push(`${report.playlists_updated} diperbarui`);
   if (report.playlists_deleted > 0) parts.push(`-${report.playlists_deleted} dihapus`);
 
   const dir =
-    report.pulled && report.pushed
-      ? 'Sinkron dua arah'
-      : report.pulled
-        ? 'Diperbarui dari cloud'
-        : report.pushed
-          ? 'Dikirim ke cloud'
-          : 'Sudah sinkron';
+    mode === 'pull_replace'
+      ? 'Disamakan mengikuti Cloud'
+      : mode === 'force_push'
+        ? 'Cloud ditimpa dari perangkat ini'
+        : report.pulled && report.pushed
+          ? 'Sinkron dua arah'
+          : report.pulled
+            ? 'Diperbarui dari cloud'
+            : report.pushed
+              ? 'Dikirim ke cloud'
+              : 'Sudah sinkron';
 
   return parts.length > 0
     ? `${dir} (${parts.join(', ')}) • rev #${report.revision}`
@@ -75,24 +82,30 @@ export function formatSyncSummary(report: CloudSyncReportDto): string {
 let inFlightSync: Promise<CloudSyncReportDto | null> | null = null;
 
 /**
- * Runs a single coalesced E2EE cloud playlist sync round-trip against the configured Cloudflare
- * Workers + D1 relay. Returns `null` if cloud sync is not linked yet.
+ * Runs an E2EE cloud playlist sync round-trip against the configured Cloudflare Workers + D1 relay.
+ * Coalesces concurrent background `merge` calls; explicit `pull_replace` / `force_push` calls wait
+ * for any in-flight sync to finish before executing.
  */
-export async function runCloudPlaylistSync(): Promise<CloudSyncReportDto | null> {
+export async function runCloudPlaylistSync(
+  mode: CloudSyncMode = 'merge'
+): Promise<CloudSyncReportDto | null> {
   if (!LumeCore.isAvailable()) return null;
   const code = await loadSavedSyncCode();
   if (!code) return null;
 
   if (inFlightSync) {
-    return inFlightSync;
+    if (mode === 'merge') {
+      return inFlightSync;
+    }
+    await inFlightSync.catch(() => {});
   }
 
   inFlightSync = (async () => {
-    const report = await LumeCore.syncPlaylistsCloud(code);
+    const report = await LumeCore.syncPlaylistsCloud(code, mode);
     await saveSyncMeta({
       lastSyncedAtMs: report.synced_at_ms,
       lastRevision: report.revision,
-      lastSummary: formatSyncSummary(report),
+      lastSummary: formatSyncSummary(report, mode),
     });
     return report;
   })().finally(() => {

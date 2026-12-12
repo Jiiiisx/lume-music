@@ -203,6 +203,8 @@ export interface CloudSyncReportDto {
   local_changed: boolean;
 }
 
+export type CloudSyncMode = 'merge' | 'pull_replace' | 'force_push';
+
 export interface HealthCheckDto {
   version: string;
   target_os: string;

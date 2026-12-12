@@ -19,6 +19,7 @@ import {
   DEFAULT_PALETTE,
   isTrackPlayableOffline,
   type AudioQuality,
+  type CloudSyncMode,
   type CloudSyncReportDto,
   type DynamicPaletteDto,
   type LyricsData,
@@ -212,7 +213,10 @@ interface PlayerContextValue {
   toggleLikeCurrent: () => Promise<void>;
   toggleLikeTrack: (track: Track) => Promise<boolean>;
   refreshLibraryState: () => Promise<void>;
-  syncCloudPlaylistsNow: (silent?: boolean) => Promise<CloudSyncReportDto | null>;
+  syncCloudPlaylistsNow: (
+    silent?: boolean,
+    mode?: CloudSyncMode
+  ) => Promise<CloudSyncReportDto | null>;
   scheduleCloudPlaylistSync: () => void;
   downloadOffline: (track: Track) => Promise<void>;
   downloadPlaylistOffline: (playlistName: string, tracks: Track[]) => Promise<void>;
@@ -536,13 +540,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const cloudSyncDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const syncCloudPlaylistsNow = useCallback(
-    async (silent = true): Promise<CloudSyncReportDto | null> => {
+    async (
+      silent = true,
+      mode: CloudSyncMode = 'merge'
+    ): Promise<CloudSyncReportDto | null> => {
       if (!LumeCore.isAvailable() || isOfflineModeRef.current) {
         return null;
       }
       try {
-        const report = await runCloudPlaylistSync();
-        if (report?.local_changed) {
+        const report = await runCloudPlaylistSync(mode);
+        if (report?.local_changed || mode === 'pull_replace') {
           await refreshLibraryState();
         }
         return report;

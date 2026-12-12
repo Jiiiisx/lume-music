@@ -120,6 +120,34 @@ pub struct CloudSyncReport {
     pub local_changed: bool,
 }
 
+/// Sync reconciliation mode between this device and the E2EE cloud vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudSyncMode {
+    /// Bidirectional merge with Smart Auto-Dedup (default for everyday sync).
+    #[default]
+    Merge,
+    /// Authoritative pull: replaces local playlists to match the cloud vault 1:1
+    /// while preserving `tracks` and `offline_tracks` (safe for downloaded audio).
+    PullReplace,
+    /// Authoritative push: overwrites the cloud vault with this device's current playlists
+    /// and tombstones obsolete remote entries so peers converge cleanly.
+    ForcePush,
+}
+
+impl CloudSyncMode {
+    pub fn parse_str(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "merge" => Ok(Self::Merge),
+            "pull_replace" | "replace_local" | "follow_cloud" => Ok(Self::PullReplace),
+            "force_push" | "overwrite_cloud" => Ok(Self::ForcePush),
+            other => Err(CoreError::InvalidInput(format!(
+                "Unsupported cloud sync mode '{other}' (expected merge, pull_replace, or force_push)"
+            ))),
+        }
+    }
+}
+
 /// Generates a fresh 256-bit cryptographically random Sync Code embedding `relay_url`.
 /// Format: `lume-sync-v1:<base64url(relay_url)>.<base64url(32_random_bytes)>`
 pub fn generate_sync_code(relay_url: &str) -> Result<String, CoreError> {
@@ -268,6 +296,16 @@ impl Default for CloudSyncClient {
     }
 }
 
+enum VaultFetchResult {
+    NotFound,
+    Found { rev: u64, blob: String },
+}
+
+enum VaultPutResult {
+    Ok(u64),
+    Conflict { rev: u64, blob: String },
+}
+
 impl CloudSyncClient {
     pub fn new() -> Self {
         let http = Client::builder()
@@ -278,63 +316,192 @@ impl CloudSyncClient {
         Self { http }
     }
 
-    /// `Send`-safe wrapper around `sync_now` for multi-threaded async runtimes (`iced`, `lume-ffi`):
-    /// opens the WAL SQLite database per step inside `spawn_blocking` so `!Sync` `rusqlite::Connection`
-    /// is never held across an `.await` point.
-    pub async fn sync_now_path(
+    async fn fetch_vault(
         &self,
-        db_path: &std::path::Path,
-        creds: &SyncCredentials,
-    ) -> Result<CloudSyncReport, CoreError> {
-        let vault_url = format!("{}/v1/vault/{}", creds.relay_url, creds.vault_id);
-        let auth_header = format!("Bearer {}", creds.auth_token);
-
+        vault_url: &str,
+        auth_header: &str,
+    ) -> Result<VaultFetchResult, CoreError> {
         let get_resp = self
             .http
-            .get(&vault_url)
-            .header("Authorization", &auth_header)
+            .get(vault_url)
+            .header("Authorization", auth_header)
             .send()
             .await
             .map_err(|e| CoreError::Network(format!("Cloud sync GET failed: {e}")))?;
 
-        let mut expected_rev: u64;
-        let mut pulled = false;
-        let mut total_merge = MergeSummary::default();
-        let needs_push: bool;
-
         match get_resp.status() {
-            StatusCode::NOT_FOUND => {
-                expected_rev = 0;
-                needs_push = true;
-            }
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(CoreError::InvalidInput(
-                    "Sync relay rejected authorization token — check your Sync Code.".into(),
-                ));
-            }
+            StatusCode::NOT_FOUND => Ok(VaultFetchResult::NotFound),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(CoreError::InvalidInput(
+                "Sync relay rejected authorization token — check your Sync Code.".into(),
+            )),
             status if !status.is_success() => {
                 let body = get_resp.text().await.unwrap_or_default();
-                return Err(CoreError::Network(format!(
+                Err(CoreError::Network(format!(
                     "Cloud sync GET returned {status}: {body}"
-                )));
+                )))
             }
             _ => {
                 let payload: VaultGetResponse = get_resp
                     .json()
                     .await
                     .map_err(|e| CoreError::Network(format!("Invalid vault GET JSON: {e}")))?;
-                expected_rev = payload.rev;
-                if !payload.blob.trim().is_empty() {
-                    let remote_snapshot = decrypt_snapshot(&payload.blob, creds)?;
-                    let path_buf = db_path.to_path_buf();
-                    let merged = tokio::task::spawn_blocking(move || -> Result<MergeSummary, CoreError> {
+                Ok(VaultFetchResult::Found {
+                    rev: payload.rev,
+                    blob: payload.blob,
+                })
+            }
+        }
+    }
+
+    async fn put_vault(
+        &self,
+        vault_url: &str,
+        auth_header: &str,
+        expected_rev: u64,
+        encrypted_blob: String,
+    ) -> Result<VaultPutResult, CoreError> {
+        let put_resp = self
+            .http
+            .put(vault_url)
+            .header("Authorization", auth_header)
+            .header("If-Match", expected_rev.to_string())
+            .json(&VaultPutRequest {
+                blob: encrypted_blob,
+            })
+            .send()
+            .await
+            .map_err(|e| CoreError::Network(format!("Cloud sync PUT failed: {e}")))?;
+
+        match put_resp.status() {
+            status if status.is_success() => {
+                let res: VaultPutResponse = put_resp.json().await.map_err(|e| {
+                    CoreError::Network(format!("Invalid vault PUT response JSON: {e}"))
+                })?;
+                Ok(VaultPutResult::Ok(res.rev))
+            }
+            StatusCode::CONFLICT => {
+                let conflict: VaultGetResponse = put_resp
+                    .json()
+                    .await
+                    .map_err(|e| CoreError::Network(format!("Invalid 409 conflict JSON: {e}")))?;
+                Ok(VaultPutResult::Conflict {
+                    rev: conflict.rev,
+                    blob: conflict.blob,
+                })
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(CoreError::InvalidInput(
+                "Sync relay rejected write token — check your Sync Code.".into(),
+            )),
+            StatusCode::PAYLOAD_TOO_LARGE => Err(CoreError::InvalidInput(
+                "Playlist sync snapshot exceeds relay size limit (1.5 MiB).".into(),
+            )),
+            status => {
+                let body = put_resp.text().await.unwrap_or_default();
+                Err(CoreError::Network(format!(
+                    "Cloud sync PUT returned {status}: {body}"
+                )))
+            }
+        }
+    }
+
+    /// `Send`-safe wrapper around `sync_with_mode` defaulting to bidirectional `CloudSyncMode::Merge`.
+    pub async fn sync_now_path(
+        &self,
+        db_path: &std::path::Path,
+        creds: &SyncCredentials,
+    ) -> Result<CloudSyncReport, CoreError> {
+        self.sync_with_mode_path(db_path, creds, CloudSyncMode::Merge)
+            .await
+    }
+
+    /// `Send`-safe cloud sync with explicit `CloudSyncMode` (`Merge`, `PullReplace`, `ForcePush`):
+    /// opens the WAL SQLite database per step inside `spawn_blocking` so `!Sync` `rusqlite::Connection`
+    /// is never held across an `.await` point.
+    pub async fn sync_with_mode_path(
+        &self,
+        db_path: &std::path::Path,
+        creds: &SyncCredentials,
+        mode: CloudSyncMode,
+    ) -> Result<CloudSyncReport, CoreError> {
+        let vault_url = format!("{}/v1/vault/{}", creds.relay_url, creds.vault_id);
+        let auth_header = format!("Bearer {}", creds.auth_token);
+
+        let fetch = self.fetch_vault(&vault_url, &auth_header).await?;
+
+        let mut expected_rev: u64;
+        let mut pulled = false;
+        let mut total_merge = MergeSummary::default();
+        let needs_push: bool;
+
+        match (mode, fetch) {
+            (CloudSyncMode::PullReplace, VaultFetchResult::NotFound) => {
+                return Err(CoreError::InvalidInput(
+                    "Cloud vault is still empty — run Sync Now on your PC first before replacing local playlists."
+                        .into(),
+                ));
+            }
+            (CloudSyncMode::PullReplace, VaultFetchResult::Found { rev, blob }) => {
+                if blob.trim().is_empty() {
+                    return Err(CoreError::InvalidInput(
+                        "Cloud vault has no playlist snapshot yet — run Sync Now on your PC first."
+                            .into(),
+                    ));
+                }
+                let remote_snapshot = decrypt_snapshot(&blob, creds)?;
+                let path_buf = db_path.to_path_buf();
+                let replaced =
+                    tokio::task::spawn_blocking(move || -> Result<MergeSummary, CoreError> {
                         let db = Database::open(&path_buf)
                             .map_err(|e| CoreError::Storage(e.to_string()))?;
-                        db.merge_sync_snapshot(&remote_snapshot)
+                        db.replace_with_sync_snapshot(&remote_snapshot)
                             .map_err(|e| CoreError::Storage(e.to_string()))
                     })
                     .await
                     .map_err(|e| CoreError::Storage(e.to_string()))??;
+                expected_rev = rev;
+                pulled = true;
+                total_merge = replaced;
+                needs_push = false;
+            }
+            (CloudSyncMode::ForcePush, VaultFetchResult::NotFound) => {
+                expected_rev = 0;
+                needs_push = true;
+            }
+            (CloudSyncMode::ForcePush, VaultFetchResult::Found { rev, blob }) => {
+                expected_rev = rev;
+                if !blob.trim().is_empty() {
+                    let remote_snapshot = decrypt_snapshot(&blob, creds)?;
+                    let path_buf = db_path.to_path_buf();
+                    tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+                        let db = Database::open(&path_buf)
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        db.record_tombstones_for_removed_remote_entries(&remote_snapshot)
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))??;
+                }
+                needs_push = true;
+            }
+            (CloudSyncMode::Merge, VaultFetchResult::NotFound) => {
+                expected_rev = 0;
+                needs_push = true;
+            }
+            (CloudSyncMode::Merge, VaultFetchResult::Found { rev, blob }) => {
+                expected_rev = rev;
+                if !blob.trim().is_empty() {
+                    let remote_snapshot = decrypt_snapshot(&blob, creds)?;
+                    let path_buf = db_path.to_path_buf();
+                    let merged =
+                        tokio::task::spawn_blocking(move || -> Result<MergeSummary, CoreError> {
+                            let db = Database::open(&path_buf)
+                                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                            db.merge_sync_snapshot(&remote_snapshot)
+                                .map_err(|e| CoreError::Storage(e.to_string()))
+                        })
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))??;
                     pulled = true;
                     needs_push = merged.remote_needs_push;
                     total_merge = merged;
@@ -361,55 +528,52 @@ impl CloudSyncClient {
                     .map_err(|e| CoreError::Storage(e.to_string()))??;
                 let encrypted_blob = encrypt_snapshot(&local_snapshot, creds)?;
 
-                let put_resp = self
-                    .http
-                    .put(&vault_url)
-                    .header("Authorization", &auth_header)
-                    .header("If-Match", expected_rev.to_string())
-                    .json(&VaultPutRequest {
-                        blob: encrypted_blob,
-                    })
-                    .send()
-                    .await
-                    .map_err(|e| CoreError::Network(format!("Cloud sync PUT failed: {e}")))?;
-
-                match put_resp.status() {
-                    status if status.is_success() => {
-                        let res: VaultPutResponse = put_resp.json().await.map_err(|e| {
-                            CoreError::Network(format!("Invalid vault PUT response JSON: {e}"))
-                        })?;
-                        final_rev = res.rev;
+                match self
+                    .put_vault(&vault_url, &auth_header, expected_rev, encrypted_blob)
+                    .await?
+                {
+                    VaultPutResult::Ok(rev) => {
+                        final_rev = rev;
                         pushed = true;
                         break;
                     }
-                    StatusCode::CONFLICT => {
-                        let conflict: VaultGetResponse = put_resp.json().await.map_err(|e| {
-                            CoreError::Network(format!("Invalid 409 conflict JSON: {e}"))
-                        })?;
-                        expected_rev = conflict.rev;
-                        if !conflict.blob.trim().is_empty() {
-                            let latest_remote = decrypt_snapshot(&conflict.blob, creds)?;
+                    VaultPutResult::Conflict { rev, blob } => {
+                        expected_rev = rev;
+                        if !blob.trim().is_empty() {
+                            let latest_remote = decrypt_snapshot(&blob, creds)?;
                             let path_buf = db_path.to_path_buf();
-                            let merged = tokio::task::spawn_blocking(
-                                move || -> Result<MergeSummary, CoreError> {
+                            if mode == CloudSyncMode::ForcePush {
+                                tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
                                     let db = Database::open(&path_buf)
                                         .map_err(|e| CoreError::Storage(e.to_string()))?;
-                                    db.merge_sync_snapshot(&latest_remote)
-                                        .map_err(|e| CoreError::Storage(e.to_string()))
-                                },
-                            )
-                            .await
-                            .map_err(|e| CoreError::Storage(e.to_string()))??;
-                            pulled = true;
-                            total_merge.playlists_added += merged.playlists_added;
-                            total_merge.playlists_updated += merged.playlists_updated;
-                            total_merge.playlists_deleted += merged.playlists_deleted;
-                            total_merge.tracks_upserted += merged.tracks_upserted;
-                            total_merge.local_changed |= merged.local_changed;
-                            if !merged.remote_needs_push {
-                                final_rev = expected_rev;
-                                pushed = false;
-                                break;
+                                    db.record_tombstones_for_removed_remote_entries(&latest_remote)
+                                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                                    Ok(())
+                                })
+                                .await
+                                .map_err(|e| CoreError::Storage(e.to_string()))??;
+                            } else {
+                                let merged = tokio::task::spawn_blocking(
+                                    move || -> Result<MergeSummary, CoreError> {
+                                        let db = Database::open(&path_buf)
+                                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                                        db.merge_sync_snapshot(&latest_remote)
+                                            .map_err(|e| CoreError::Storage(e.to_string()))
+                                    },
+                                )
+                                .await
+                                .map_err(|e| CoreError::Storage(e.to_string()))??;
+                                pulled = true;
+                                total_merge.playlists_added += merged.playlists_added;
+                                total_merge.playlists_updated += merged.playlists_updated;
+                                total_merge.playlists_deleted += merged.playlists_deleted;
+                                total_merge.tracks_upserted += merged.tracks_upserted;
+                                total_merge.local_changed |= merged.local_changed;
+                                if !merged.remote_needs_push {
+                                    final_rev = expected_rev;
+                                    pushed = false;
+                                    break;
+                                }
                             }
                         }
                         if attempt + 1 == MAX_CONFLICT_RETRIES {
@@ -418,22 +582,6 @@ impl CloudSyncClient {
                                     .into(),
                             ));
                         }
-                    }
-                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                        return Err(CoreError::InvalidInput(
-                            "Sync relay rejected write token — check your Sync Code.".into(),
-                        ));
-                    }
-                    StatusCode::PAYLOAD_TOO_LARGE => {
-                        return Err(CoreError::InvalidInput(
-                            "Playlist sync snapshot exceeds relay size limit (1.5 MiB).".into(),
-                        ));
-                    }
-                    status => {
-                        let body = put_resp.text().await.unwrap_or_default();
-                        return Err(CoreError::Network(format!(
-                            "Cloud sync PUT returned {status}: {body}"
-                        )));
                     }
                 }
             }
@@ -462,56 +610,76 @@ impl CloudSyncClient {
         })
     }
 
-    /// Executes a complete bidirectional E2EE playlist sync against the relay:
-    /// 1. `GET` latest encrypted vault (if any), decrypt, and merge into local SQLite.
-    /// 2. If remote didn't exist or merged local state differs from remote, encrypt & `PUT`
-    ///    with `If-Match: <rev>`, automatically re-merging and retrying up to 3× on `409 Conflict`.
+    /// Executes a complete bidirectional E2EE playlist sync (`CloudSyncMode::Merge`).
     pub async fn sync_now(
         &self,
         db: &Database,
         creds: &SyncCredentials,
     ) -> Result<CloudSyncReport, CoreError> {
+        self.sync_with_mode(db, creds, CloudSyncMode::Merge).await
+    }
+
+    /// Executes an E2EE playlist sync against an open `Database` handle with explicit `CloudSyncMode`.
+    pub async fn sync_with_mode(
+        &self,
+        db: &Database,
+        creds: &SyncCredentials,
+        mode: CloudSyncMode,
+    ) -> Result<CloudSyncReport, CoreError> {
         let vault_url = format!("{}/v1/vault/{}", creds.relay_url, creds.vault_id);
         let auth_header = format!("Bearer {}", creds.auth_token);
 
-        let get_resp = self
-            .http
-            .get(&vault_url)
-            .header("Authorization", &auth_header)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(format!("Cloud sync GET failed: {e}")))?;
+        let fetch = self.fetch_vault(&vault_url, &auth_header).await?;
 
         let mut expected_rev: u64;
         let mut pulled = false;
         let mut total_merge = MergeSummary::default();
         let needs_push: bool;
 
-        match get_resp.status() {
-            StatusCode::NOT_FOUND => {
-                // Brand new vault on server: push local playlists if any exist (or even empty baseline).
+        match (mode, fetch) {
+            (CloudSyncMode::PullReplace, VaultFetchResult::NotFound) => {
+                return Err(CoreError::InvalidInput(
+                    "Cloud vault is still empty — run Sync Now on your PC first before replacing local playlists."
+                        .into(),
+                ));
+            }
+            (CloudSyncMode::PullReplace, VaultFetchResult::Found { rev, blob }) => {
+                if blob.trim().is_empty() {
+                    return Err(CoreError::InvalidInput(
+                        "Cloud vault has no playlist snapshot yet — run Sync Now on your PC first."
+                            .into(),
+                    ));
+                }
+                let remote_snapshot = decrypt_snapshot(&blob, creds)?;
+                let replaced = db
+                    .replace_with_sync_snapshot(&remote_snapshot)
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                expected_rev = rev;
+                pulled = true;
+                total_merge = replaced;
+                needs_push = false;
+            }
+            (CloudSyncMode::ForcePush, VaultFetchResult::NotFound) => {
                 expected_rev = 0;
                 needs_push = true;
             }
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(CoreError::InvalidInput(
-                    "Sync relay rejected authorization token — check your Sync Code.".into(),
-                ));
+            (CloudSyncMode::ForcePush, VaultFetchResult::Found { rev, blob }) => {
+                expected_rev = rev;
+                if !blob.trim().is_empty() {
+                    let remote_snapshot = decrypt_snapshot(&blob, creds)?;
+                    db.record_tombstones_for_removed_remote_entries(&remote_snapshot)
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                }
+                needs_push = true;
             }
-            status if !status.is_success() => {
-                let body = get_resp.text().await.unwrap_or_default();
-                return Err(CoreError::Network(format!(
-                    "Cloud sync GET returned {status}: {body}"
-                )));
+            (CloudSyncMode::Merge, VaultFetchResult::NotFound) => {
+                expected_rev = 0;
+                needs_push = true;
             }
-            _ => {
-                let payload: VaultGetResponse = get_resp
-                    .json()
-                    .await
-                    .map_err(|e| CoreError::Network(format!("Invalid vault GET JSON: {e}")))?;
-                expected_rev = payload.rev;
-                if !payload.blob.trim().is_empty() {
-                    let remote_snapshot = decrypt_snapshot(&payload.blob, creds)?;
+            (CloudSyncMode::Merge, VaultFetchResult::Found { rev, blob }) => {
+                expected_rev = rev;
+                if !blob.trim().is_empty() {
+                    let remote_snapshot = decrypt_snapshot(&blob, creds)?;
                     let merged = db
                         .merge_sync_snapshot(&remote_snapshot)
                         .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -534,47 +702,37 @@ impl CloudSyncClient {
                     .map_err(|e| CoreError::Storage(e.to_string()))?;
                 let encrypted_blob = encrypt_snapshot(&local_snapshot, creds)?;
 
-                let put_resp = self
-                    .http
-                    .put(&vault_url)
-                    .header("Authorization", &auth_header)
-                    .header("If-Match", expected_rev.to_string())
-                    .json(&VaultPutRequest {
-                        blob: encrypted_blob,
-                    })
-                    .send()
-                    .await
-                    .map_err(|e| CoreError::Network(format!("Cloud sync PUT failed: {e}")))?;
-
-                match put_resp.status() {
-                    status if status.is_success() => {
-                        let res: VaultPutResponse = put_resp.json().await.map_err(|e| {
-                            CoreError::Network(format!("Invalid vault PUT response JSON: {e}"))
-                        })?;
-                        final_rev = res.rev;
+                match self
+                    .put_vault(&vault_url, &auth_header, expected_rev, encrypted_blob)
+                    .await?
+                {
+                    VaultPutResult::Ok(rev) => {
+                        final_rev = rev;
                         pushed = true;
                         break;
                     }
-                    StatusCode::CONFLICT => {
-                        let conflict: VaultGetResponse = put_resp.json().await.map_err(|e| {
-                            CoreError::Network(format!("Invalid 409 conflict JSON: {e}"))
-                        })?;
-                        expected_rev = conflict.rev;
-                        if !conflict.blob.trim().is_empty() {
-                            let latest_remote = decrypt_snapshot(&conflict.blob, creds)?;
-                            let merged = db
-                                .merge_sync_snapshot(&latest_remote)
-                                .map_err(|e| CoreError::Storage(e.to_string()))?;
-                            pulled = true;
-                            total_merge.playlists_added += merged.playlists_added;
-                            total_merge.playlists_updated += merged.playlists_updated;
-                            total_merge.playlists_deleted += merged.playlists_deleted;
-                            total_merge.tracks_upserted += merged.tracks_upserted;
-                            total_merge.local_changed |= merged.local_changed;
-                            if !merged.remote_needs_push {
-                                final_rev = expected_rev;
-                                pushed = false;
-                                break;
+                    VaultPutResult::Conflict { rev, blob } => {
+                        expected_rev = rev;
+                        if !blob.trim().is_empty() {
+                            let latest_remote = decrypt_snapshot(&blob, creds)?;
+                            if mode == CloudSyncMode::ForcePush {
+                                db.record_tombstones_for_removed_remote_entries(&latest_remote)
+                                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                            } else {
+                                let merged = db
+                                    .merge_sync_snapshot(&latest_remote)
+                                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                                pulled = true;
+                                total_merge.playlists_added += merged.playlists_added;
+                                total_merge.playlists_updated += merged.playlists_updated;
+                                total_merge.playlists_deleted += merged.playlists_deleted;
+                                total_merge.tracks_upserted += merged.tracks_upserted;
+                                total_merge.local_changed |= merged.local_changed;
+                                if !merged.remote_needs_push {
+                                    final_rev = expected_rev;
+                                    pushed = false;
+                                    break;
+                                }
                             }
                         }
                         if attempt + 1 == MAX_CONFLICT_RETRIES {
@@ -583,22 +741,6 @@ impl CloudSyncClient {
                                     .into(),
                             ));
                         }
-                    }
-                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                        return Err(CoreError::InvalidInput(
-                            "Sync relay rejected write token — check your Sync Code.".into(),
-                        ));
-                    }
-                    StatusCode::PAYLOAD_TOO_LARGE => {
-                        return Err(CoreError::InvalidInput(
-                            "Playlist sync snapshot exceeds relay size limit (1.5 MiB).".into(),
-                        ));
-                    }
-                    status => {
-                        let body = put_resp.text().await.unwrap_or_default();
-                        return Err(CoreError::Network(format!(
-                            "Cloud sync PUT returned {status}: {body}"
-                        )));
                     }
                 }
             }
@@ -857,6 +999,114 @@ mod tests {
             2,
             "must preserve both Laptop Mix and peer conflict playlist after 409 merge-retry"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pull_replace_and_force_push_modes_work_and_guard_empty_vault() {
+        #[derive(Default)]
+        struct VaultState {
+            rev: u64,
+            blob: Option<String>,
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let code = generate_sync_code(&format!("http://{addr}")).unwrap();
+        let creds = parse_sync_code(&code).unwrap();
+
+        let state = Arc::new(Mutex::new(VaultState::default()));
+        let state_srv = Arc::clone(&state);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (_head, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+
+                let (status, resp_body) = {
+                    let mut guard = state_srv.lock().unwrap();
+                    if first_line.starts_with("GET ") {
+                        if let Some(blob) = &guard.blob {
+                            (
+                                "200 OK",
+                                serde_json::json!({ "rev": guard.rev, "blob": blob }).to_string(),
+                            )
+                        } else {
+                            ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
+                        }
+                    } else if first_line.starts_with("PUT ") {
+                        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+                        guard.rev += 1;
+                        guard.blob = Some(parsed["blob"].as_str().unwrap().to_string());
+                        (
+                            "200 OK",
+                            serde_json::json!({ "rev": guard.rev }).to_string(),
+                        )
+                    } else {
+                        ("400 Bad Request", "{}".to_string())
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = CloudSyncClient::new();
+        let pc = Database::open_in_memory().unwrap();
+        let iphone = Database::open_in_memory().unwrap();
+
+        let t1 = sample_track("sp1", "PC Track");
+        let t2 = sample_track("sp2", "Old iPhone Track");
+        pc.upsert_track(&t1, None).unwrap();
+        let pc_pl = pc.create_playlist("PC Only").unwrap();
+        pc.add_track_to_playlist(&pc_pl.id, &t1.uid).unwrap();
+
+        iphone.upsert_track(&t2, None).unwrap();
+        let ios_pl = iphone.create_playlist("Old iPhone").unwrap();
+        iphone.add_track_to_playlist(&ios_pl.id, &t2.uid).unwrap();
+
+        // 1. PullReplace on empty 404 vault MUST fail safely without wiping iPhone playlists!
+        assert!(client
+            .sync_with_mode(&iphone, &creds, CloudSyncMode::PullReplace)
+            .await
+            .is_err());
+        assert_eq!(iphone.list_playlists().unwrap().len(), 1);
+
+        // 2. PC pushes its playlist via ForcePush -> rev 1.
+        let r_push = client
+            .sync_with_mode(&pc, &creds, CloudSyncMode::ForcePush)
+            .await
+            .unwrap();
+        assert!(r_push.pushed);
+        assert!(!r_push.pulled);
+        assert_eq!(r_push.revision, 1);
+
+        // 3. iPhone runs PullReplace -> matches PC 1:1 without pushing Old iPhone up!
+        let r_pull = client
+            .sync_with_mode(&iphone, &creds, CloudSyncMode::PullReplace)
+            .await
+            .unwrap();
+        assert!(r_pull.pulled);
+        assert!(!r_pull.pushed);
+        assert_eq!(r_pull.playlists_added, 1);
+        assert_eq!(r_pull.playlists_deleted, 1);
+        let ios_lists = iphone.list_playlists().unwrap();
+        assert_eq!(ios_lists.len(), 1);
+        assert_eq!(ios_lists[0].id, pc_pl.id);
 
         server.abort();
     }

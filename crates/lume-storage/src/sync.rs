@@ -93,6 +93,199 @@ fn is_syncable_source_type(source_type: &str) -> bool {
     matches!(source_type, "spotify" | "ytm")
 }
 
+/// Normalizes an imported playlist URL (strips query parameters like `?si=...`, fragments, and
+/// trailing slashes) so independently imported playlists on PC & iPhone match reliably.
+fn normalize_source_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let clean = without_query.trim_end_matches('/').to_ascii_lowercase();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Normalizes a playlist display name for safe 1-to-1 deduplication across devices.
+fn normalize_playlist_name(raw: &str) -> Option<String> {
+    let collapsed: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn is_playlist_alive(
+    pl: &SyncPlaylistRecord,
+    tombstones: &HashMap<(String, String), i64>,
+) -> bool {
+    let deleted_at = tombstones
+        .get(&("playlist".to_string(), pl.id.clone()))
+        .copied()
+        .unwrap_or(0);
+    let latest = pl.updated_at_ms.max(pl.tracks_updated_at_ms);
+    !(deleted_at > 0 && deleted_at >= latest)
+}
+
+/// Finds deterministic 1-to-1 duplicate pairs `(local_id -> remote_id)` for playlists created or
+/// imported independently on two devices before Cloud Sync was linked:
+/// - Pass 1: matching normalized `source_url` (e.g. same Spotify/YTM playlist URL).
+/// - Pass 2: unique matching normalized `name` (case/whitespace-insensitive).
+fn match_duplicate_playlists(
+    local_playlists: &[SyncPlaylistRecord],
+    remote_playlists: &[SyncPlaylistRecord],
+    tombstones: &HashMap<(String, String), i64>,
+) -> HashMap<String, String> {
+    let local_ids: HashSet<&str> = local_playlists.iter().map(|p| p.id.as_str()).collect();
+    let remote_ids: HashSet<&str> = remote_playlists.iter().map(|p| p.id.as_str()).collect();
+
+    let unmatched_local: Vec<&SyncPlaylistRecord> = local_playlists
+        .iter()
+        .filter(|p| !remote_ids.contains(p.id.as_str()) && is_playlist_alive(p, tombstones))
+        .collect();
+    let unmatched_remote: Vec<&SyncPlaylistRecord> = remote_playlists
+        .iter()
+        .filter(|p| !local_ids.contains(p.id.as_str()) && is_playlist_alive(p, tombstones))
+        .collect();
+
+    let mut local_to_remote: HashMap<String, String> = HashMap::new();
+    let mut used_remote: HashSet<&str> = HashSet::new();
+
+    // Pass 1: match by unique normalized `source_url`.
+    let mut remote_by_url: HashMap<String, Vec<&SyncPlaylistRecord>> = HashMap::new();
+    for rp in &unmatched_remote {
+        if let Some(url) = rp.source_url.as_deref().and_then(normalize_source_url) {
+            remote_by_url.entry(url).or_default().push(rp);
+        }
+    }
+    let mut local_by_url: HashMap<String, Vec<&SyncPlaylistRecord>> = HashMap::new();
+    for lp in &unmatched_local {
+        if let Some(url) = lp.source_url.as_deref().and_then(normalize_source_url) {
+            local_by_url.entry(url).or_default().push(lp);
+        }
+    }
+    for (url, lps) in &local_by_url {
+        if lps.len() == 1 {
+            if let Some(rps) = remote_by_url.get(url) {
+                if rps.len() == 1 {
+                    local_to_remote.insert(lps[0].id.clone(), rps[0].id.clone());
+                    used_remote.insert(rps[0].id.as_str());
+                }
+            }
+        }
+    }
+
+    // Pass 2: match remaining by unique normalized `name`.
+    let mut remote_by_name: HashMap<String, Vec<&SyncPlaylistRecord>> = HashMap::new();
+    for rp in &unmatched_remote {
+        if used_remote.contains(rp.id.as_str()) {
+            continue;
+        }
+        if let Some(name) = normalize_playlist_name(&rp.name) {
+            remote_by_name.entry(name).or_default().push(rp);
+        }
+    }
+    let mut local_by_name: HashMap<String, Vec<&SyncPlaylistRecord>> = HashMap::new();
+    for lp in &unmatched_local {
+        if local_to_remote.contains_key(&lp.id) {
+            continue;
+        }
+        if let Some(name) = normalize_playlist_name(&lp.name) {
+            local_by_name.entry(name).or_default().push(lp);
+        }
+    }
+    for (name, lps) in &local_by_name {
+        if lps.len() == 1 {
+            if let Some(rps) = remote_by_name.get(name) {
+                if rps.len() == 1 {
+                    local_to_remote.insert(lps[0].id.clone(), rps[0].id.clone());
+                    used_remote.insert(rps[0].id.as_str());
+                }
+            }
+        }
+    }
+
+    local_to_remote
+}
+
+fn upsert_remote_track_tx(
+    tx: &rusqlite::Transaction<'_>,
+    track: &Track,
+    now_ms: i64,
+) -> Result<(), StorageError> {
+    let (source_type, source_id) = source_parts(&track.source);
+    let artists_json = serde_json::to_string(&track.artists)
+        .map_err(|e| StorageError::Serialization(e.to_string()))?;
+    tx.execute(
+        r#"
+        INSERT INTO tracks (
+            uid, source_type, source_id, title, artists_json, album,
+            duration_ms, artwork_ref, is_liked, file_mtime, updated_at
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9)
+        ON CONFLICT(uid) DO UPDATE SET
+            title = excluded.title,
+            artists_json = excluded.artists_json,
+            album = COALESCE(excluded.album, tracks.album),
+            duration_ms = CASE
+                WHEN excluded.duration_ms > 0 THEN excluded.duration_ms
+                ELSE tracks.duration_ms
+            END,
+            artwork_ref = COALESCE(tracks.artwork_ref, excluded.artwork_ref)
+        "#,
+        params![
+            track.uid,
+            source_type,
+            source_id,
+            track.title,
+            artists_json,
+            track.album,
+            track.duration_ms as i64,
+            track.artwork_ref,
+            now_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Snapshots any Desktop `TrackSource::Local` items inside existing local playlists so they are
+/// never erased when rewriting `playlist_tracks`.
+fn snapshot_local_file_items(
+    conn: &rusqlite::Connection,
+) -> Result<HashMap<String, Vec<(String, i64)>>, StorageError> {
+    let mut preserved: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT pt.playlist_id, pt.track_uid, pt.added_at
+        FROM playlist_tracks pt
+        INNER JOIN tracks t ON t.uid = pt.track_uid
+        WHERE t.source_type = 'local'
+        ORDER BY pt.playlist_id ASC, pt.position ASC
+        "#,
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (pl_id, uid, added_at) = row?;
+        preserved.entry(pl_id).or_default().push((uid, added_at));
+    }
+    Ok(preserved)
+}
+
 /// Merge two ordered track lists for the same playlist without dropping concurrent additions
 /// or resurrecting tombstoned removals.
 fn merge_playlist_items(
@@ -330,11 +523,15 @@ impl Database {
     /// Deterministically merges a remote `SyncSnapshot` into the local SQLite database.
     ///
     /// Guarantees:
+    /// - Smart Auto-Dedup: reconciles playlists created/imported independently on two devices
+    ///   (matching by normalized `source_url` or unique normalized `name`) under the canonical
+    ///   remote playlist ID instead of duplicating them.
     /// - Preserves any `TrackSource::Local` tracks already present inside Desktop playlists.
     /// - Honors playlist and track tombstones without resurrecting deleted entries.
     /// - Preserves concurrent track additions made offline on both devices.
     pub fn merge_sync_snapshot(&self, remote: &SyncSnapshot) -> Result<MergeSummary, StorageError> {
         let local = self.export_sync_snapshot()?;
+        let now_ms = now_epoch_ms();
 
         // 1. Merge tombstones (max deleted_at per (entity_type, entity_key)).
         let mut merged_tombstones: HashMap<(String, String), i64> = HashMap::new();
@@ -347,7 +544,7 @@ impl Database {
                 .or_insert(ts);
         }
 
-        // 2. Build lookup maps for local & remote playlists and tracks.
+        // 2. Build lookup maps for local & remote playlists and tracks, plus Smart Auto-Dedup map.
         let local_pl_map: HashMap<&str, &SyncPlaylistRecord> = local
             .playlists
             .iter()
@@ -365,6 +562,16 @@ impl Database {
             .map(|t| (t.uid.as_str(), t))
             .collect();
 
+        // Reconcile independently created/imported local playlists onto their canonical remote ID.
+        let dedup_local_to_remote =
+            match_duplicate_playlists(&local.playlists, &remote.playlists, &merged_tombstones);
+        let mut dedup_remote_from_local: HashMap<&str, &SyncPlaylistRecord> = HashMap::new();
+        for (local_id, remote_id) in &dedup_local_to_remote {
+            if let Some(lp) = local_pl_map.get(local_id.as_str()).copied() {
+                dedup_remote_from_local.insert(remote_id.as_str(), lp);
+            }
+        }
+
         let mut all_playlist_ids: Vec<String> = local_pl_map
             .keys()
             .chain(remote_pl_map.keys())
@@ -375,31 +582,14 @@ impl Database {
         all_playlist_ids.sort();
 
         // Snapshot any Desktop `TrackSource::Local` items inside each existing local playlist so
-        // they are never erased when rewriting `playlist_tracks`.
-        let mut preserved_local_items: HashMap<String, Vec<(String, i64)>> = HashMap::new();
-        {
-            let mut stmt = self.connection().prepare(
-                r#"
-                SELECT pt.playlist_id, pt.track_uid, pt.added_at
-                FROM playlist_tracks pt
-                INNER JOIN tracks t ON t.uid = pt.track_uid
-                WHERE t.source_type = 'local'
-                ORDER BY pt.playlist_id ASC, pt.position ASC
-                "#,
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (pl_id, uid, added_at) = row?;
+        // they are never erased when rewriting `playlist_tracks` (and follow remapped IDs).
+        let mut preserved_local_items = snapshot_local_file_items(self.connection())?;
+        for (old_local_id, new_remote_id) in &dedup_local_to_remote {
+            if let Some(items) = preserved_local_items.remove(old_local_id) {
                 preserved_local_items
-                    .entry(pl_id)
+                    .entry(new_remote_id.clone())
                     .or_default()
-                    .push((uid, added_at));
+                    .extend(items);
             }
         }
 
@@ -409,7 +599,29 @@ impl Database {
         let mut tracks_needed_from_remote: HashSet<String> = HashSet::new();
 
         for pl_id in &all_playlist_ids {
-            let local_pl = local_pl_map.get(pl_id.as_str()).copied();
+            // If this local playlist was deduplicated into a canonical remote playlist ID, drop
+            // the redundant local ID and tombstone it so it never resurrects on other devices.
+            if let Some(target_remote_id) = dedup_local_to_remote.get(pl_id) {
+                let _ = target_remote_id;
+                playlists_to_delete.push(pl_id.clone());
+                let lp_latest = local_pl_map
+                    .get(pl_id.as_str())
+                    .map(|p| p.updated_at_ms.max(p.tracks_updated_at_ms))
+                    .unwrap_or(0);
+                let tb_ts = now_ms.max(lp_latest.saturating_add(1));
+                merged_tombstones
+                    .entry(("playlist".to_string(), pl_id.clone()))
+                    .and_modify(|cur| *cur = (*cur).max(tb_ts))
+                    .or_insert(tb_ts);
+                summary.playlists_deleted += 1;
+                summary.local_changed = true;
+                continue;
+            }
+
+            let local_pl = local_pl_map
+                .get(pl_id.as_str())
+                .copied()
+                .or_else(|| dedup_remote_from_local.get(pl_id.as_str()).copied());
             let remote_pl = remote_pl_map.get(pl_id.as_str()).copied();
             let pl_deleted_at = merged_tombstones
                 .get(&("playlist".to_string(), pl_id.clone()))
@@ -418,12 +630,13 @@ impl Database {
 
             match (local_pl, remote_pl) {
                 (Some(lp), Some(rp)) => {
+                    let is_dedup_remap = lp.id != *pl_id;
                     let latest_edit = lp
                         .updated_at_ms
                         .max(lp.tracks_updated_at_ms)
                         .max(rp.updated_at_ms)
                         .max(rp.tracks_updated_at_ms);
-                    if pl_deleted_at >= latest_edit && pl_deleted_at > 0 {
+                    if !is_dedup_remap && pl_deleted_at >= latest_edit && pl_deleted_at > 0 {
                         playlists_to_delete.push(pl_id.clone());
                         summary.playlists_deleted += 1;
                         summary.local_changed = true;
@@ -431,18 +644,18 @@ impl Database {
                     }
 
                     let (name, origin, source_url, is_editable) =
-                        if rp.updated_at_ms > lp.updated_at_ms {
+                        if rp.updated_at_ms >= lp.updated_at_ms {
                             (
                                 rp.name.clone(),
                                 rp.origin.clone(),
-                                rp.source_url.clone(),
+                                rp.source_url.clone().or_else(|| lp.source_url.clone()),
                                 rp.is_editable,
                             )
                         } else {
                             (
                                 lp.name.clone(),
                                 lp.origin.clone(),
-                                lp.source_url.clone(),
+                                lp.source_url.clone().or_else(|| rp.source_url.clone()),
                                 lp.is_editable,
                             )
                         };
@@ -474,7 +687,7 @@ impl Database {
                         items: merged_items,
                     };
 
-                    if &merged != lp {
+                    if is_dedup_remap || &merged != lp {
                         summary.playlists_updated += 1;
                         summary.local_changed = true;
                     }
@@ -527,43 +740,12 @@ impl Database {
         // Upsert needed remote streaming tracks (without clobbering existing local likes or higher-res art).
         for uid in &tracks_needed_from_remote {
             if let Some(track) = remote_track_map.get(uid.as_str()) {
-                let (source_type, source_id) = source_parts(&track.source);
-                let artists_json = serde_json::to_string(&track.artists)
-                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
-                tx.execute(
-                    r#"
-                    INSERT INTO tracks (
-                        uid, source_type, source_id, title, artists_json, album,
-                        duration_ms, artwork_ref, is_liked, file_mtime, updated_at
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9)
-                    ON CONFLICT(uid) DO UPDATE SET
-                        title = excluded.title,
-                        artists_json = excluded.artists_json,
-                        album = COALESCE(excluded.album, tracks.album),
-                        duration_ms = CASE
-                            WHEN excluded.duration_ms > 0 THEN excluded.duration_ms
-                            ELSE tracks.duration_ms
-                        END,
-                        artwork_ref = COALESCE(tracks.artwork_ref, excluded.artwork_ref)
-                    "#,
-                    params![
-                        track.uid,
-                        source_type,
-                        source_id,
-                        track.title,
-                        artists_json,
-                        track.album,
-                        track.duration_ms as i64,
-                        track.artwork_ref,
-                        now_epoch_ms(),
-                    ],
-                )?;
+                upsert_remote_track_tx(&tx, track, now_ms)?;
                 summary.tracks_upserted += 1;
             }
         }
 
-        // Delete playlists killed by tombstones.
+        // Delete playlists killed by tombstones or merged via Smart Auto-Dedup.
         for del_id in &playlists_to_delete {
             tx.execute("DELETE FROM playlists WHERE id = ?1", [del_id])?;
         }
@@ -609,7 +791,6 @@ impl Database {
 
             let mut pos: i64 = 0;
             for item in &pl.items {
-                // Only insert if the track row exists in `tracks` (guards FK constraint).
                 let exists: bool = tx
                     .query_row(
                         "SELECT 1 FROM tracks WHERE uid = ?1",
@@ -657,6 +838,243 @@ impl Database {
         summary.remote_needs_push = !post_merge.canonical_eq(remote);
 
         Ok(summary)
+    }
+
+    /// Replaces the local playlist list atomically with the authoritative `remote` snapshot
+    /// ("Follow PC / Cloud").
+    ///
+    /// Safety guarantees:
+    /// - NEVER deletes rows from `tracks` or `offline_tracks`, so downloaded offline audio on
+    ///   iPhone remains 100% intact and playable.
+    /// - Preserves any Desktop `TrackSource::Local` audio items belonging to matching playlists.
+    /// - Sets `summary.remote_needs_push = false` (never pushes local leftovers back to cloud).
+    pub fn replace_with_sync_snapshot(
+        &self,
+        remote: &SyncSnapshot,
+    ) -> Result<MergeSummary, StorageError> {
+        let local = self.export_sync_snapshot()?;
+        let now_ms = now_epoch_ms();
+
+        let mut remote_tombstones: HashMap<(String, String), i64> = HashMap::new();
+        for tb in &remote.tombstones {
+            let key = (tb.entity_type.clone(), tb.entity_key.clone());
+            let ts = normalize_epoch_ms(tb.deleted_at_ms);
+            remote_tombstones
+                .entry(key)
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
+        }
+
+        let local_pl_map: HashMap<&str, &SyncPlaylistRecord> = local
+            .playlists
+            .iter()
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        let remote_track_map: HashMap<&str, &Track> = remote
+            .tracks
+            .iter()
+            .filter(|t| is_syncable_source(&t.source))
+            .map(|t| (t.uid.as_str(), t))
+            .collect();
+
+        // Preserve Desktop `TrackSource::Local` items across exact ID or dedup-matched playlists.
+        let mut preserved_local_items = snapshot_local_file_items(self.connection())?;
+        let dedup_map =
+            match_duplicate_playlists(&local.playlists, &remote.playlists, &remote_tombstones);
+        for (old_local_id, new_remote_id) in &dedup_map {
+            if let Some(items) = preserved_local_items.remove(old_local_id) {
+                preserved_local_items
+                    .entry(new_remote_id.clone())
+                    .or_default()
+                    .extend(items);
+            }
+        }
+
+        let mut alive_remote_playlists: Vec<SyncPlaylistRecord> = Vec::new();
+        let mut alive_remote_ids: HashSet<&str> = HashSet::new();
+        let mut tracks_needed: HashSet<String> = HashSet::new();
+        let mut summary = MergeSummary::default();
+
+        for rp in &remote.playlists {
+            if !is_playlist_alive(rp, &remote_tombstones) {
+                continue;
+            }
+            let items: Vec<SyncPlaylistItem> = rp
+                .items
+                .iter()
+                .filter(|item| {
+                    let tb_key = playlist_track_tombstone_key(&rp.id, &item.track_uid);
+                    !remote_tombstones
+                        .get(&("playlist_track".to_string(), tb_key))
+                        .is_some_and(|&del| del >= item.added_at_ms)
+                })
+                .cloned()
+                .collect();
+            for item in &items {
+                if remote_track_map.contains_key(item.track_uid.as_str()) {
+                    tracks_needed.insert(item.track_uid.clone());
+                }
+            }
+            let mut clean_pl = rp.clone();
+            clean_pl.items = items;
+            match local_pl_map.get(clean_pl.id.as_str()) {
+                None => {
+                    summary.playlists_added += 1;
+                    summary.local_changed = true;
+                }
+                Some(lp) if **lp != clean_pl => {
+                    summary.playlists_updated += 1;
+                    summary.local_changed = true;
+                }
+                Some(_) => {}
+            }
+            alive_remote_ids.insert(rp.id.as_str());
+            alive_remote_playlists.push(clean_pl);
+        }
+
+        for lp in &local.playlists {
+            if !alive_remote_ids.contains(lp.id.as_str()) {
+                summary.playlists_deleted += 1;
+                summary.local_changed = true;
+            }
+        }
+
+        let tx = self.connection().unchecked_transaction()?;
+
+        for uid in &tracks_needed {
+            if let Some(track) = remote_track_map.get(uid.as_str()) {
+                upsert_remote_track_tx(&tx, track, now_ms)?;
+                summary.tracks_upserted += 1;
+            }
+        }
+
+        // Replace playlists & tombstones atomically (`tracks` and `offline_tracks` remain untouched).
+        tx.execute("DELETE FROM playlists", [])?;
+        tx.execute("DELETE FROM sync_tombstones", [])?;
+
+        for pl in &alive_remote_playlists {
+            tx.execute(
+                r#"
+                INSERT INTO playlists (
+                    id, name, origin, source_url, is_editable,
+                    created_at, updated_at, tracks_updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "#,
+                params![
+                    pl.id,
+                    pl.name,
+                    pl.origin,
+                    pl.source_url,
+                    if pl.is_editable { 1 } else { 0 },
+                    pl.created_at_ms,
+                    pl.updated_at_ms,
+                    pl.tracks_updated_at_ms,
+                ],
+            )?;
+
+            let mut pos: i64 = 0;
+            for item in &pl.items {
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM tracks WHERE uid = ?1",
+                        [&item.track_uid],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if exists {
+                    tx.execute(
+                        r#"
+                        INSERT INTO playlist_tracks (playlist_id, track_uid, position, added_at)
+                        VALUES (?1, ?2, ?3, ?4)
+                        "#,
+                        params![pl.id, item.track_uid, pos, item.added_at_ms],
+                    )?;
+                    pos += 1;
+                }
+            }
+
+            if let Some(local_files) = preserved_local_items.get(&pl.id) {
+                for (local_uid, added_at) in local_files {
+                    tx.execute(
+                        r#"
+                        INSERT INTO playlist_tracks (playlist_id, track_uid, position, added_at)
+                        VALUES (?1, ?2, ?3, ?4)
+                        "#,
+                        params![pl.id, local_uid, pos, added_at],
+                    )?;
+                    pos += 1;
+                }
+            }
+        }
+
+        for ((entity_type, entity_key), deleted_at) in &remote_tombstones {
+            Database::record_tombstone_conn(&tx, entity_type, entity_key, *deleted_at)?;
+        }
+
+        tx.commit()?;
+        summary.remote_needs_push = false;
+        Ok(summary)
+    }
+
+    /// Records tombstones locally for any playlist or playlist-track present in `remote` that is
+    /// absent locally, so a subsequent `ForcePush` cleanly removes those obsolete entries on peer
+    /// devices during their next normal sync.
+    pub fn record_tombstones_for_removed_remote_entries(
+        &self,
+        remote: &SyncSnapshot,
+    ) -> Result<usize, StorageError> {
+        let local = self.export_sync_snapshot()?;
+        let now_ms = now_epoch_ms();
+        let local_map: HashMap<&str, &SyncPlaylistRecord> = local
+            .playlists
+            .iter()
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+
+        let mut recorded = 0usize;
+        let tx = self.connection().unchecked_transaction()?;
+
+        for rp in &remote.playlists {
+            match local_map.get(rp.id.as_str()) {
+                None => {
+                    let rp_latest = rp.updated_at_ms.max(rp.tracks_updated_at_ms);
+                    let ts = now_ms.max(rp_latest.saturating_add(1));
+                    Database::record_tombstone_conn(&tx, "playlist", &rp.id, ts)?;
+                    recorded += 1;
+                }
+                Some(lp) => {
+                    let local_uids: HashSet<&str> =
+                        lp.items.iter().map(|i| i.track_uid.as_str()).collect();
+                    for item in &rp.items {
+                        if !local_uids.contains(item.track_uid.as_str()) {
+                            let tb_key = playlist_track_tombstone_key(&rp.id, &item.track_uid);
+                            let ts = now_ms.max(item.added_at_ms.saturating_add(1));
+                            Database::record_tombstone_conn(&tx, "playlist_track", &tb_key, ts)?;
+                            recorded += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bump local playlists' `tracks_updated_at` slightly past remote's timestamps so ordering
+        // from this device wins authoritatively on peers.
+        for rp in &remote.playlists {
+            if let Some(lp) = local_map.get(rp.id.as_str()) {
+                let win_ts = now_ms.max(rp.updated_at_ms.max(rp.tracks_updated_at_ms) + 1);
+                if lp.tracks_updated_at_ms < win_ts || lp.updated_at_ms < win_ts {
+                    tx.execute(
+                        "UPDATE playlists SET updated_at = MAX(updated_at, ?1), tracks_updated_at = MAX(tracks_updated_at, ?1) WHERE id = ?2",
+                        params![win_ts, lp.id],
+                    )?;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(recorded)
     }
 }
 
@@ -896,5 +1314,148 @@ mod tests {
         assert_eq!(snap.playlists[0].created_at_ms, 1_700_000_000_000);
         assert_eq!(snap.playlists[0].updated_at_ms, 1_700_000_500_000);
         assert_eq!(snap.playlists[0].tracks_updated_at_ms, 1_700_000_500_000);
+    }
+
+    #[test]
+    fn smart_dedup_merges_same_source_url_and_same_name_playlists_without_duplicates() {
+        let laptop = Database::open_in_memory().unwrap();
+        let iphone = Database::open_in_memory().unwrap();
+
+        let t1 = mk_spotify_track("sp1", "Song 1");
+        let t2 = mk_spotify_track("sp2", "Song 2");
+        let t3 = mk_spotify_track("sp3", "Song 3");
+
+        // Independently imported same Spotify playlist URL (with different ?si= query strings -> different UUIDs).
+        let pc_imp = laptop
+            .upsert_imported_spotify_playlist(
+                "Galau Night",
+                "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=pc111",
+                &[t1.clone()],
+            )
+            .unwrap();
+        let ios_imp = iphone
+            .upsert_imported_spotify_playlist(
+                "Galau Night",
+                "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=ios999",
+                &[t1.clone(), t2.clone()],
+            )
+            .unwrap();
+        assert_ne!(pc_imp.id, ios_imp.id);
+
+        // Independently created custom playlist with same name (case/whitespace variation -> different UUIDs).
+        laptop.upsert_track(&t1, None).unwrap();
+        let pc_custom = laptop.create_playlist("Road Trip").unwrap();
+        laptop.add_track_to_playlist(&pc_custom.id, &t1.uid).unwrap();
+
+        iphone.upsert_track(&t3, None).unwrap();
+        let ios_custom = iphone.create_playlist("  road  trip ").unwrap();
+        iphone.add_track_to_playlist(&ios_custom.id, &t3.uid).unwrap();
+        assert_ne!(pc_custom.id, ios_custom.id);
+
+        // iPhone merges PC snapshot -> must collapse into 2 playlists total (PC's canonical IDs), zero duplicates!
+        let pc_snap = laptop.export_sync_snapshot().unwrap();
+        let summary = iphone.merge_sync_snapshot(&pc_snap).unwrap();
+        assert_eq!(summary.playlists_deleted, 2);
+
+        let ios_lists = iphone.list_playlists().unwrap();
+        assert_eq!(ios_lists.len(), 2);
+        let ids: HashSet<String> = ios_lists.iter().map(|p| p.id.clone()).collect();
+        assert!(ids.contains(&pc_imp.id));
+        assert!(ids.contains(&pc_custom.id));
+
+        // Combined tracks preserved without losing iPhone's extra tracks.
+        let imp_tracks: HashSet<String> = iphone
+            .get_playlist_tracks(&pc_imp.id)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.uid)
+            .collect();
+        assert_eq!(imp_tracks.len(), 2);
+        assert!(imp_tracks.contains(&t1.uid));
+        assert!(imp_tracks.contains(&t2.uid));
+
+        let custom_tracks: HashSet<String> = iphone
+            .get_playlist_tracks(&pc_custom.id)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.uid)
+            .collect();
+        assert_eq!(custom_tracks.len(), 2);
+        assert!(custom_tracks.contains(&t1.uid));
+        assert!(custom_tracks.contains(&t3.uid));
+    }
+
+    #[test]
+    fn replace_with_sync_snapshot_matches_remote_exactly_and_preserves_offline_tracks() {
+        let laptop = Database::open_in_memory().unwrap();
+        let iphone = Database::open_in_memory().unwrap();
+
+        let t1 = mk_spotify_track("sp1", "PC Track 1");
+        let t2 = mk_spotify_track("sp2", "iPhone Extra Track");
+
+        laptop.upsert_track(&t1, None).unwrap();
+        let pc_pl = laptop.create_playlist("PC Master").unwrap();
+        laptop.add_track_to_playlist(&pc_pl.id, &t1.uid).unwrap();
+
+        // iPhone has its own old playlist + downloaded offline audio for t1.
+        iphone.upsert_track(&t1, None).unwrap();
+        iphone.upsert_track(&t2, None).unwrap();
+        iphone
+            .upsert_offline_track(&t1, "/var/mobile/offline/sp1.m4a", 4_200_000, "audio/mp4")
+            .unwrap();
+        let ios_old = iphone.create_playlist("Old iPhone Playlist").unwrap();
+        iphone.add_track_to_playlist(&ios_old.id, &t2.uid).unwrap();
+
+        let summary = iphone
+            .replace_with_sync_snapshot(&laptop.export_sync_snapshot().unwrap())
+            .unwrap();
+        assert!(summary.local_changed);
+        assert!(!summary.remote_needs_push);
+        assert_eq!(summary.playlists_added, 1);
+        assert_eq!(summary.playlists_deleted, 1);
+
+        let ios_lists = iphone.list_playlists().unwrap();
+        assert_eq!(ios_lists.len(), 1);
+        assert_eq!(ios_lists[0].id, pc_pl.id);
+        assert_eq!(ios_lists[0].name, "PC Master");
+
+        // Offline track record must remain 100% intact!
+        let offline = iphone.get_offline_track(&t1.uid).unwrap();
+        assert!(offline.is_some());
+        assert_eq!(offline.unwrap().file_size_bytes, 4_200_000);
+    }
+
+    #[test]
+    fn force_push_tombstones_remove_obsolete_remote_duplicates_on_peers() {
+        let laptop = Database::open_in_memory().unwrap();
+        let iphone = Database::open_in_memory().unwrap();
+
+        let t1 = mk_spotify_track("sp1", "Shared Track");
+        laptop.upsert_track(&t1, None).unwrap();
+        let pc_pl = laptop.create_playlist("Clean Playlist").unwrap();
+        laptop.add_track_to_playlist(&pc_pl.id, &t1.uid).unwrap();
+
+        // Simulate a bloated cloud snapshot containing both PC's playlist and a stale duplicate.
+        iphone.upsert_track(&t1, None).unwrap();
+        iphone
+            .merge_sync_snapshot(&laptop.export_sync_snapshot().unwrap())
+            .unwrap();
+        let dup_pl = iphone.create_playlist("Duplicate Old").unwrap();
+        iphone.add_track_to_playlist(&dup_pl.id, &t1.uid).unwrap();
+        let bloated_cloud = iphone.export_sync_snapshot().unwrap();
+        assert_eq!(bloated_cloud.playlists.len(), 2);
+
+        // Laptop prepares for ForcePush against bloated_cloud -> records tombstone for dup_pl.
+        let recorded = laptop
+            .record_tombstones_for_removed_remote_entries(&bloated_cloud)
+            .unwrap();
+        assert!(recorded >= 1);
+
+        // Laptop exports authoritative snapshot; iPhone does a normal merge -> dup_pl disappears!
+        let forced_snap = laptop.export_sync_snapshot().unwrap();
+        iphone.merge_sync_snapshot(&forced_snap).unwrap();
+        let ios_lists = iphone.list_playlists().unwrap();
+        assert_eq!(ios_lists.len(), 1);
+        assert_eq!(ios_lists[0].id, pc_pl.id);
     }
 }
