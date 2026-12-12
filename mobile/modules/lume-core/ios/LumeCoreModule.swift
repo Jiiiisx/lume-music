@@ -555,6 +555,18 @@ public class LumeCoreModule: Module {
       }
     }
 
+    AsyncFunction("streamCacheStats") { (promise: Promise) in
+      self.runAsync(promise) { core in
+        try core.streamCacheStatsJson()
+      }
+    }
+
+    AsyncFunction("clearStreamCache") { (promise: Promise) in
+      self.runAsyncVoid(promise) { core in
+        try core.clearStreamCache()
+      }
+    }
+
     AsyncFunction("generateSyncCode") { (relayUrl: String, promise: Promise) in
       self.runAsync(promise) { core in
         try core.generateSyncCode(relayUrl: relayUrl)

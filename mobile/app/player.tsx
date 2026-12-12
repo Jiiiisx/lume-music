@@ -30,6 +30,7 @@ import { SyncedLyricsView } from '../src/components/SyncedLyricsView';
 import { usePlaybackProgress, usePlayer } from '../src/context/PlayerContext';
 import { LumeTheme } from '../src/theme';
 import { formatDurationMs, type LyricsData, trackArtistDisplay } from '../src/types';
+import { optimizeArtworkUrl } from '../src/utils/artworkUrl';
 
 const SLEEP_PRESETS = [15, 30, 45, 60];
 
@@ -180,6 +181,7 @@ export default function PlayerModal() {
     toggleLikeCurrent,
     downloadOffline,
     refreshLyrics,
+    ensureLyricsLoaded,
     openTrackMenu,
     isOfflineMode,
     notifyOffline,
@@ -200,6 +202,13 @@ export default function PlayerModal() {
       mass: 0.75,
     });
   }, [showLyrics, tabProgress]);
+
+  // Lazy-fetch lyrics on demand when the user opens the Lyrics tab (saves data on cellular).
+  useEffect(() => {
+    if (showLyrics && currentTrack) {
+      ensureLyricsLoaded();
+    }
+  }, [currentTrack, ensureLyricsLoaded, showLyrics]);
 
   useEffect(() => {
     coverScale.value = withSpring(isPlaying ? 1 : 0.93, {
@@ -277,11 +286,13 @@ export default function PlayerModal() {
     }
   };
 
+  const backdropArtUri = optimizeArtworkUrl(currentTrack.artwork_ref, { blurBackdrop: true });
+
   return (
     <View style={styles.root}>
-      {currentTrack.artwork_ref && (
+      {backdropArtUri.length > 0 && (
         <Image
-          source={{ uri: currentTrack.artwork_ref }}
+          source={{ uri: backdropArtUri, cache: 'force-cache' }}
           style={styles.backdropImg}
           blurRadius={70}
           resizeMode="cover"

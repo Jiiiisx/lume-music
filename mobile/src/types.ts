@@ -236,6 +236,12 @@ export type ShuffleMode = 'off' | 'normal' | 'smart';
 
 export type AudioQuality = 'low' | 'standard' | 'high';
 
+export interface StreamCacheStatsDto {
+  track_count: number;
+  total_bytes: number;
+  max_bytes: number;
+}
+
 export function trackArtistDisplay(track: Track): string {
   return track.artists.length > 0 ? track.artists.join(', ') : 'Unknown Artist';
 }

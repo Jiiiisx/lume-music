@@ -20,6 +20,9 @@
         "UIBackgroundModes": [
           "audio"
         ],
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        },
         "NSLocalNetworkUsageDescription": "Lume Music connects to your local development server over Wi-Fi for Fast Refresh."
       }
     },

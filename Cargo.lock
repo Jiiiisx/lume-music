@@ -3570,6 +3570,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "dirs",
+ "flate2",
  "lofty",
  "lume-core",
  "lume-storage",

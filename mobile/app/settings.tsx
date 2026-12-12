@@ -38,6 +38,7 @@ import {
   type CloudSyncMode,
   type HealthCheckDto,
   type ParsedSyncCodeDto,
+  type StreamCacheStatsDto,
 } from '../src/types';
 
 const QUALITY_OPTIONS: { value: AudioQuality; label: string; desc: string }[] = [
@@ -53,6 +54,9 @@ export default function SettingsModal() {
     setDynamicThemeEnabled,
     audioQuality,
     setAudioQuality,
+    autoCellularDataSaver,
+    setAutoCellularDataSaver,
+    isCellularSaverActive,
     wifiOnlyBackground,
     setWifiOnlyBackground,
     isDeviceOffline,
@@ -71,6 +75,7 @@ export default function SettingsModal() {
   const [clientId, setClientId] = useState('');
   const [spotifyConnected, setSpotifyConnected] = useState(false);
   const [health, setHealth] = useState<HealthCheckDto | null>(null);
+  const [streamCacheStats, setStreamCacheStats] = useState<StreamCacheStatsDto | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [syncInfo, setSyncInfo] = useState<ParsedSyncCodeDto | null>(null);
   const [syncStatusText, setSyncStatusText] = useState<string | null>(null);
@@ -92,7 +97,12 @@ export default function SettingsModal() {
       }
       if (LumeCore.isAvailable()) {
         try {
-          setHealth(await LumeCore.healthCheck());
+          const [h, sc] = await Promise.all([
+            LumeCore.healthCheck(),
+            LumeCore.streamCacheStats().catch(() => null),
+          ]);
+          setHealth(h);
+          if (sc) setStreamCacheStats(sc);
         } catch {
           // Ignore.
         }
@@ -470,10 +480,29 @@ export default function SettingsModal() {
               />
             </View>
             <View style={styles.divider} />
+            <View style={styles.switchRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.rowTitle}>Auto Hemat di Data Seluler</Text>
+                <Text style={styles.rowDesc}>
+                  {isCellularSaverActive
+                    ? 'Aktif sekarang: audio otomatis Hemat (~64 kbps), lirik on-demand saat tab Lyrics dibuka, prefetch ditunda, dan gambar dikecilkan.'
+                    : 'Saat memakai jaringan seluler, otomatis turunkan kualitas ke Hemat (~64 kbps), tunda prefetch lagu berikutnya, dan muat lirik hanya saat dibuka.'}
+                </Text>
+              </View>
+              <Switch
+                value={autoCellularDataSaver}
+                onValueChange={(v) => void setAutoCellularDataSaver(v)}
+                trackColor={{ false: 'rgba(255,255,255,0.16)', true: LumeTheme.emerald }}
+                thumbColor="#FFFFFF"
+              />
+            </View>
+            <View style={styles.divider} />
             <View>
-              <Text style={styles.rowTitle}>Kualitas Audio Streaming</Text>
+              <Text style={styles.rowTitle}>Kualitas Audio Streaming (Wi-Fi / Default)</Text>
               <Text style={styles.rowDesc}>
-                Pilih Hemat saat pakai kuota seluler untuk memangkas konsumsi data hingga ~50%.
+                {isCellularSaverActive
+                  ? 'Saat ini sedang memakai Data Seluler — kualitas otomatis diturunkan ke Hemat.'
+                  : 'Lagu yang selesai diputar otomatis di-cache (hingga 250 MB) agar replay menggunakan 0 byte kuota.'}
               </Text>
               <View style={styles.qualityRow}>
                 {QUALITY_OPTIONS.map((opt) => {
@@ -500,8 +529,8 @@ export default function SettingsModal() {
               <View style={{ flex: 1 }}>
                 <Text style={styles.rowTitle}>Tunda Background di Data Seluler</Text>
                 <Text style={styles.rowDesc}>
-                  Hanya jalankan pengunduhan cover otomatis & sinkronisasi cover playlist saat
-                  terhubung ke Wi-Fi.
+                  Hanya jalankan backfill cover otomatis, enrichment cover playlist, dan auto Cloud
+                  Sync saat terhubung ke Wi-Fi.
                 </Text>
               </View>
               <Switch
@@ -580,10 +609,31 @@ export default function SettingsModal() {
           </View>
 
           <View style={styles.panel}>
-            <Text style={styles.panelTitle}>Penyimpanan Offline</Text>
+            <Text style={styles.panelTitle}>Penyimpanan & Cache Audio</Text>
             <Text style={styles.rowDesc}>
-              {offlineEntries.length} lagu tersimpan • {formatBytes(offlineBytes)} terpakai di iPhone
+              Offline Permanen: {offlineEntries.length} lagu • {formatBytes(offlineBytes)} terpakai
             </Text>
+            {streamCacheStats && (
+              <Text style={styles.rowDesc}>
+                Cache Streaming Otomatis (LRU): {streamCacheStats.track_count} lagu •{' '}
+                {formatBytes(streamCacheStats.total_bytes)} / {formatBytes(streamCacheStats.max_bytes)}
+              </Text>
+            )}
+            {streamCacheStats && streamCacheStats.total_bytes > 0 && (
+              <Pressable
+                onPress={() => {
+                  void (async () => {
+                    await LumeCore.clearStreamCache().catch(() => {});
+                    const next = await LumeCore.streamCacheStats().catch(() => null);
+                    if (next) setStreamCacheStats(next);
+                  })();
+                }}
+                style={[styles.btn, styles.ghostBtn, { flexDirection: 'row', gap: 8 }]}
+              >
+                <Ionicons name="sparkles-outline" size={16} color="#FFFFFF" />
+                <Text style={styles.btnTextWhite}>Bersihkan Cache Streaming (Aman untuk Offline)</Text>
+              </Pressable>
+            )}
             {offlineEntries.length > 0 && (
               <Pressable onPress={handleClearOffline} style={styles.clearBtn}>
                 <Ionicons name="trash-outline" size={17} color={LumeTheme.rose} />

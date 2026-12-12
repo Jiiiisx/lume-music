@@ -397,8 +397,8 @@ impl Database {
             ORDER BY id ASC
             "#,
         )?;
-        let raw_playlists: Vec<(String, String, String, Option<String>, bool, i64, i64, i64)> =
-            pl_stmt
+        type RawPlaylistRow = (String, String, String, Option<String>, bool, i64, i64, i64);
+        let raw_playlists: Vec<RawPlaylistRow> = pl_stmt
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -1330,7 +1330,7 @@ mod tests {
             .upsert_imported_spotify_playlist(
                 "Galau Night",
                 "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=pc111",
-                &[t1.clone()],
+                std::slice::from_ref(&t1),
             )
             .unwrap();
         let ios_imp = iphone

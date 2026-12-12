@@ -1,8 +1,10 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use librespot_core::authentication::Credentials;
+use librespot_core::cache::Cache;
 use librespot_core::config::SessionConfig;
 use librespot_core::{Session, SpotifyId, SpotifyUri};
 use librespot_playback::audio_backend::{Sink, SinkError, SinkResult};
@@ -64,6 +66,7 @@ pub trait SpotifyBackend: Send {
     fn seek(&mut self, pos_ms: u64);
     fn set_volume(&mut self, volume: f32);
     fn set_quality(&mut self, _quality: AudioQuality) {}
+    fn clear_cache(&mut self) {}
     fn disconnect(&mut self);
 }
 
@@ -143,6 +146,15 @@ impl Sink for LumeRodioSink {
     }
 }
 
+/// Default on-disk LRU audio cache limit for native Spotify (`librespot`) streams (300 MiB).
+const LIBRESPOT_AUDIO_CACHE_MAX_BYTES: u64 = 300 * 1024 * 1024;
+
+/// Default directory for `librespot` encrypted Spotify audio chunk cache (audio-only, zero credentials).
+pub fn default_librespot_cache_dir() -> PathBuf {
+    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("LumeMusic").join("cache").join("librespot")
+}
+
 /// Real `librespot 0.8` native Spotify playback backend.
 pub struct LibrespotBackend {
     shared: Arc<Mutex<LibrespotState>>,
@@ -150,6 +162,7 @@ pub struct LibrespotBackend {
     active_track_uid: Arc<Mutex<Option<String>>>,
     sink_stop_flag: Arc<AtomicBool>,
     mixer: Arc<SoftMixer>,
+    audio_cache_dir: Option<PathBuf>,
     volume: f32,
     quality: AudioQuality,
 }
@@ -180,6 +193,10 @@ impl Default for LibrespotBackend {
 
 impl LibrespotBackend {
     pub fn new() -> Self {
+        Self::with_audio_cache_dir(Some(default_librespot_cache_dir()))
+    }
+
+    pub fn with_audio_cache_dir(audio_cache_dir: Option<PathBuf>) -> Self {
         let mixer = Arc::new(
             SoftMixer::open(MixerConfig::default()).expect("SoftMixer::open should never fail"),
         );
@@ -190,6 +207,7 @@ impl LibrespotBackend {
             active_track_uid: Arc::new(Mutex::new(None)),
             sink_stop_flag: Arc::new(AtomicBool::new(false)),
             mixer,
+            audio_cache_dir,
             volume: 1.0,
             quality: AudioQuality::Standard,
         }
@@ -264,9 +282,20 @@ impl SpotifyBackend for LibrespotBackend {
         let active_track_uid = Arc::clone(&self.active_track_uid);
         let sink_stop_flag = Arc::clone(&self.sink_stop_flag);
         let mixer = Arc::clone(&self.mixer);
+        let audio_cache_dir = self.audio_cache_dir.clone();
 
         let connect_task = rt.spawn(async move {
-            let session = Session::new(SessionConfig::default(), None);
+            // Audio-only disk cache (credentials_path = None so tokens stay exclusively in DPAPI).
+            let cache = audio_cache_dir.as_deref().and_then(|dir| {
+                Cache::new(
+                    None::<&std::path::Path>,
+                    None::<&std::path::Path>,
+                    Some(dir),
+                    Some(LIBRESPOT_AUDIO_CACHE_MAX_BYTES),
+                )
+                .ok()
+            });
+            let session = Session::new(SessionConfig::default(), cache);
             let creds = Credentials::with_access_token(access_token.clone());
             if let Err(err) = session.connect(creds, false).await {
                 if active_gen.load(Ordering::Acquire) == gen {
@@ -425,6 +454,13 @@ impl SpotifyBackend for LibrespotBackend {
 
     fn set_quality(&mut self, quality: AudioQuality) {
         self.quality = quality;
+    }
+
+    fn clear_cache(&mut self) {
+        if let Some(dir) = &self.audio_cache_dir {
+            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::create_dir_all(dir);
+        }
     }
 
     fn disconnect(&mut self) {

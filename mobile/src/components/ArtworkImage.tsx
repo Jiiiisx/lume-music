@@ -8,6 +8,8 @@ import {
   type ViewStyle,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useCellularDataSaver } from '../context/PlayerContext';
+import { optimizeArtworkUrl as optimizeArtworkUrlCore } from '../utils/artworkUrl';
 
 interface ArtworkImageProps {
   uri: string | null | undefined;
@@ -20,38 +22,10 @@ interface ArtworkImageProps {
 
 /**
  * Downscales remote Google (`googleusercontent.com`) and Spotify (`i.scdn.co`) cover URLs when
- * rendered as small list/card thumbnails, saving ~60-80% image bandwidth while keeping full HD
- * for large Now Playing / Driving / Hero artwork. Local `file://` URIs are left untouched.
+ * rendered as small list/card thumbnails or under Cellular Data Saver. Local `file://` URIs are untouched.
  */
-export function optimizeArtworkUrl(uri: string, targetPx?: number): string {
-  const trimmed = uri.trim();
-  if (!trimmed || trimmed.startsWith('file://') || !targetPx || targetPx > 160) {
-    return trimmed;
-  }
-
-  if (trimmed.includes('googleusercontent.com')) {
-    const eqIdx = trimmed.lastIndexOf('=');
-    if (eqIdx !== -1) {
-      const prefix = trimmed.slice(0, eqIdx);
-      const suffix = trimmed.slice(eqIdx + 1);
-      if (suffix.startsWith('w') && suffix.includes('-h')) {
-        const px = targetPx <= 72 ? 180 : 256;
-        const parts = suffix.split('-').map((part) => {
-          if (/^w\d+$/.test(part)) return `w${px}`;
-          if (/^h\d+$/.test(part)) return `h${px}`;
-          return part;
-        });
-        return `${prefix}=${parts.join('-')}`;
-      }
-    }
-    return trimmed;
-  }
-
-  if (trimmed.includes('i.scdn.co/image/ab67616d0000b273')) {
-    return trimmed.replace('ab67616d0000b273', 'ab67616d00001e02');
-  }
-
-  return trimmed;
+export function optimizeArtworkUrl(uri: string, targetPx?: number, dataSaver = false): string {
+  return optimizeArtworkUrlCore(uri, { targetPx, dataSaver });
 }
 
 /**
@@ -70,6 +44,7 @@ export const ArtworkImage = React.memo(function ArtworkImage({
   iconColor = 'rgba(255,255,255,0.72)',
 }: ArtworkImageProps) {
   const [failedUri, setFailedUri] = useState<string | null>(null);
+  const cellularSaver = useCellularDataSaver();
   const flat = StyleSheet.flatten(style);
   const dimW = typeof flat?.width === 'number' ? flat.width : undefined;
   const dimH = typeof flat?.height === 'number' ? flat.height : undefined;
@@ -77,7 +52,7 @@ export const ArtworkImage = React.memo(function ArtworkImage({
     dimW !== undefined && dimH !== undefined
       ? Math.max(dimW, dimH)
       : (dimW ?? dimH);
-  const resolvedUri = optimizeArtworkUrl(uri ?? '', maxDim);
+  const resolvedUri = optimizeArtworkUrl(uri ?? '', maxDim, cellularSaver);
   const canRenderImage = resolvedUri.length > 0 && failedUri !== resolvedUri;
 
   if (!canRenderImage) {
@@ -91,7 +66,7 @@ export const ArtworkImage = React.memo(function ArtworkImage({
   return (
     <View style={[style as StyleProp<ViewStyle>, styles.shell]}>
       <Image
-        source={{ uri: resolvedUri }}
+        source={{ uri: resolvedUri, cache: 'force-cache' }}
         style={styles.fill}
         onError={() => setFailedUri(resolvedUri)}
       />

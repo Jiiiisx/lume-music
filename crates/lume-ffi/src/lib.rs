@@ -1,3 +1,5 @@
+mod stream_cache;
+
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,9 @@ use lume_providers::{
 };
 use lume_storage::{ArtCache, Database, OfflineTrackRecord, SpotifyTokenSet, WEEKLY_CHARTS_TTL_S};
 use serde::{Deserialize, Serialize};
+use stream_cache::{
+    LocalStreamProxy, MobileAudioStreamCache, DEFAULT_MOBILE_STREAM_CACHE_MAX_BYTES,
+};
 use tokio::runtime::Runtime;
 
 uniffi::setup_scaffolding!();
@@ -134,6 +139,8 @@ pub struct LumeMobileCore {
     offline_dir: PathBuf,
     local_audio_dir: PathBuf,
     art_cache_dir: PathBuf,
+    stream_cache: Arc<Mutex<MobileAudioStreamCache>>,
+    stream_proxy: Option<LocalStreamProxy>,
     palette_cache: Mutex<HashMap<String, DynamicPaletteDto>>,
 }
 
@@ -761,6 +768,18 @@ impl LumeMobileCore {
             .build()
             .map_err(|e| LumeFfiError::internal(format!("failed to build tokio runtime: {e}")))?;
 
+        let stream_cache = Arc::new(Mutex::new(MobileAudioStreamCache::new(
+            cache_path.join("stream_audio"),
+            DEFAULT_MOBILE_STREAM_CACHE_MAX_BYTES,
+        )));
+        let stream_proxy = LocalStreamProxy::start(
+            runtime.handle(),
+            http.clone(),
+            Arc::clone(&stream_cache),
+            cache_path.join("stream_tmp"),
+        )
+        .ok();
+
         Ok(Arc::new(Self {
             runtime,
             db: Mutex::new(db),
@@ -771,6 +790,8 @@ impl LumeMobileCore {
             offline_dir,
             local_audio_dir,
             art_cache_dir,
+            stream_cache,
+            stream_proxy,
             palette_cache: Mutex::new(HashMap::new()),
         }))
     }
@@ -865,12 +886,50 @@ impl LumeMobileCore {
             });
         }
 
+        let active_quality = self.ytm.audio_quality();
+        if !force_rematch {
+            let cached_hit = self
+                .stream_cache
+                .lock()
+                .ok()
+                .and_then(|mut c| c.get_path(&track.uid, active_quality));
+            if let Some(cached_path) = cached_hit {
+                let source_used = match &track.source {
+                    TrackSource::Spotify { .. } => PlaybackSourceUsed::YouTubeFallback,
+                    TrackSource::YouTubeMusic { .. } => PlaybackSourceUsed::YouTubeDirect,
+                    TrackSource::Local { .. } => PlaybackSourceUsed::LocalFile,
+                };
+                return to_json(&PlayableStreamDto {
+                    uri: to_file_uri(&cached_path),
+                    is_offline: false,
+                    source_used,
+                    resolved_video_id: None,
+                    artwork_uri: local_art,
+                });
+            }
+        } else if let Some(proxy) = &self.stream_proxy {
+            proxy.invalidate_track(&track.uid);
+        } else if let Ok(mut cache) = self.stream_cache.lock() {
+            cache.evict_track_uid(&track.uid);
+        }
+
         let (url, source_used, resolved_video_id) = self
             .runtime
             .block_on(self.resolve_remote_http_stream(&track, force_rematch))?;
 
+        let playable_uri = if (url.starts_with("http://") || url.starts_with("https://"))
+            && self.stream_proxy.is_some()
+        {
+            self.stream_proxy
+                .as_ref()
+                .map(|proxy| proxy.register_stream(&track.uid, active_quality, url.clone()))
+                .unwrap_or(url)
+        } else {
+            url
+        };
+
         to_json(&PlayableStreamDto {
-            uri: url,
+            uri: playable_uri,
             is_offline: false,
             source_used,
             resolved_video_id,
@@ -1431,11 +1490,21 @@ impl LumeMobileCore {
         spotify_track_id: String,
         yt_video_id: String,
     ) -> Result<(), LumeFfiError> {
+        let sp_id = spotify_track_id.trim();
+        let uid = TrackSource::Spotify {
+            id: sp_id.to_string(),
+        }
+        .canonical_uid();
+        if let Some(proxy) = &self.stream_proxy {
+            proxy.invalidate_track(&uid);
+        } else if let Ok(mut cache) = self.stream_cache.lock() {
+            cache.evict_track_uid(&uid);
+        }
         let db = self
             .db
             .lock()
             .map_err(|_| LumeFfiError::internal("database mutex poisoned"))?;
-        db.put_yt_mapping(spotify_track_id.trim(), yt_video_id.trim(), 1.0)
+        db.put_yt_mapping(sp_id, yt_video_id.trim(), 1.0)
             .map_err(|e| LumeFfiError::storage(e.to_string()))
     }
 
@@ -1787,6 +1856,25 @@ impl LumeMobileCore {
     /// Updates the preferred YouTube Music audio streaming quality (`low`, `standard`, `high`).
     pub fn set_audio_quality(&self, quality: String) -> Result<(), LumeFfiError> {
         self.ytm.set_audio_quality(AudioQuality::from_str_lossy(&quality));
+        Ok(())
+    }
+
+    /// Returns current on-disk streaming audio LRU cache usage (`track_count`, `total_bytes`, `max_bytes`).
+    pub fn stream_cache_stats_json(&self) -> Result<String, LumeFfiError> {
+        let stats = self
+            .stream_cache
+            .lock()
+            .map_err(|_| LumeFfiError::internal("stream cache mutex poisoned"))?
+            .stats();
+        to_json(&stats)
+    }
+
+    /// Clears only the temporary LRU streamed audio cache (never touches permanent offline downloads).
+    pub fn clear_stream_cache(&self) -> Result<(), LumeFfiError> {
+        self.stream_cache
+            .lock()
+            .map_err(|_| LumeFfiError::internal("stream cache mutex poisoned"))?
+            .clear();
         Ok(())
     }
 

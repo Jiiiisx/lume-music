@@ -43,6 +43,41 @@ const KEY_DYNAMIC_THEME = 'lume_dynamic_theme_enabled';
 const KEY_MANUAL_OFFLINE = 'lume_manual_offline_mode';
 const KEY_AUDIO_QUALITY = 'lume_audio_quality_v1';
 const KEY_WIFI_ONLY_BG = 'lume_wifi_only_background_v1';
+const KEY_AUTO_CELLULAR_SAVER = 'lume_auto_cellular_saver_v1';
+
+const cellularSaverStore = {
+  active: false,
+  listeners: new Set<() => void>(),
+};
+
+function publishCellularSaver(active: boolean): void {
+  if (cellularSaverStore.active === active) return;
+  cellularSaverStore.active = active;
+  cellularSaverStore.listeners.forEach((listener) => listener());
+}
+
+function subscribeCellularSaver(listener: () => void): () => void {
+  cellularSaverStore.listeners.add(listener);
+  return () => {
+    cellularSaverStore.listeners.delete(listener);
+  };
+}
+
+function getCellularSaverSnapshot(): boolean {
+  return cellularSaverStore.active;
+}
+
+/**
+ * Isolated selector for whether Cellular Data Saver is currently active.
+ * Backed by `useSyncExternalStore` so `ArtworkImage` rows never re-render on playback ticks.
+ */
+export function useCellularDataSaver(): boolean {
+  return useSyncExternalStore(
+    subscribeCellularSaver,
+    getCellularSaverSnapshot,
+    getCellularSaverSnapshot
+  );
+}
 
 export interface PlaybackProgressSnapshot {
   positionMs: number;
@@ -185,6 +220,9 @@ interface PlayerContextValue {
   palette: DynamicPaletteDto;
   dynamicThemeEnabled: boolean;
   audioQuality: AudioQuality;
+  effectiveAudioQuality: AudioQuality;
+  autoCellularDataSaver: boolean;
+  isCellularSaverActive: boolean;
   wifiOnlyBackground: boolean;
   menuTrack: Track | null;
   menuTrackContext: TrackMenuContext | null;
@@ -226,8 +264,10 @@ interface PlayerContextValue {
   refreshOfflineCache: () => Promise<void>;
   backfillOfflineCoversNow: (isAuto?: boolean) => Promise<void>;
   refreshLyrics: () => Promise<void>;
+  ensureLyricsLoaded: () => void;
   setDynamicThemeEnabled: (enabled: boolean) => Promise<void>;
   setAudioQuality: (quality: AudioQuality) => Promise<void>;
+  setAutoCellularDataSaver: (enabled: boolean) => Promise<void>;
   setWifiOnlyBackground: (enabled: boolean) => Promise<void>;
   setManualOfflineMode: (enabled: boolean) => Promise<void>;
   notifyOffline: (message?: string) => void;
@@ -262,6 +302,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   connectionTypeRef.current = connectionType;
   const [manualOfflineMode, setManualOfflineModeState] = useState(false);
   const [audioQuality, setAudioQualityState] = useState<AudioQuality>('standard');
+  const [autoCellularDataSaver, setAutoCellularDataSaverState] = useState(true);
   const [wifiOnlyBackground, setWifiOnlyBackgroundState] = useState(true);
   const wifiOnlyBackgroundRef = useRef(true);
   wifiOnlyBackgroundRef.current = wifiOnlyBackground;
@@ -271,6 +312,15 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const isOfflineMode = isDeviceOffline || manualOfflineMode;
   const isOfflineModeRef = useRef(isOfflineMode);
   isOfflineModeRef.current = isOfflineMode;
+  const isCellularSaverActive =
+    !isOfflineMode && autoCellularDataSaver && connectionType === 'cellular';
+  const isCellularSaverActiveRef = useRef(isCellularSaverActive);
+  isCellularSaverActiveRef.current = isCellularSaverActive;
+  const effectiveAudioQuality: AudioQuality = isCellularSaverActive ? 'low' : audioQuality;
+  const effectiveAudioQualityRef = useRef<AudioQuality>(effectiveAudioQuality);
+  effectiveAudioQualityRef.current = effectiveAudioQuality;
+  const appliedAudioQualityRef = useRef<AudioQuality | null>(null);
+  const lyricsFetchedForGenRef = useRef(-1);
   const [shuffleMode, setShuffleMode] = useState<ShuffleMode>('off');
   const shuffle = shuffleMode !== 'off';
   const [smartTrackUids, setSmartTrackUids] = useState<Set<string>>(new Set());
@@ -408,9 +458,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     setAudioQualityState(quality);
     prefetchCacheRef.current.clear();
     await SecureStore.setItemAsync(KEY_AUDIO_QUALITY, quality).catch(() => {});
+    const target: AudioQuality = isCellularSaverActiveRef.current ? 'low' : quality;
+    effectiveAudioQualityRef.current = target;
     if (LumeCore.isAvailable()) {
-      await LumeCore.setAudioQuality(quality).catch(() => {});
+      await LumeCore.setAudioQuality(target)
+        .then(() => {
+          appliedAudioQualityRef.current = target;
+        })
+        .catch(() => {});
     }
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }, []);
+
+  const setAutoCellularDataSaver = useCallback(async (enabled: boolean) => {
+    setAutoCellularDataSaverState(enabled);
+    prefetchCacheRef.current.clear();
+    await SecureStore.setItemAsync(KEY_AUTO_CELLULAR_SAVER, enabled ? '1' : '0').catch(() => {});
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
   }, []);
 
@@ -547,6 +610,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       if (!LumeCore.isAvailable() || isOfflineModeRef.current) {
         return null;
       }
+      if (
+        silent &&
+        mode === 'merge' &&
+        wifiOnlyBackgroundRef.current &&
+        connectionTypeRef.current === 'cellular'
+      ) {
+        return null;
+      }
       try {
         const report = await runCloudPlaylistSync(mode);
         if (report?.local_changed || mode === 'pull_replace') {
@@ -605,6 +676,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       const gen = ++loadGenRef.current;
       finishedHandledForGenRef.current = -1;
       prefetchedForGenRef.current = -1;
+      lyricsFetchedForGenRef.current = -1;
       setErrorMessage(null);
       setCurrentTrack(track);
       currentTrackRef.current = track;
@@ -613,6 +685,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       effectiveDurationRef.current = track.duration_ms;
       publishProgress(initialSeekMs, track.duration_ms);
       setLyrics(null);
+      setLyricsLoading(false);
 
       if (newQueue) {
         queueRef.current = newQueue;
@@ -626,11 +699,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         setQueueIndex(explicitIndex);
       }
 
-      void updateDynamicPalette(track.artwork_ref);
+      // Only extract palette immediately when artwork is already a local `file://` URI;
+      // otherwise wait for `resolvePlayableTrack` so offline covers (`offline/covers/<uid>.jpg`)
+      // are used locally with 0 network bytes instead of fetching an HTTPS thumbnail first.
+      const hasLocalArtAlready = Boolean(track.artwork_ref?.startsWith('file://'));
+      if (hasLocalArtAlready) {
+        void updateDynamicPalette(track.artwork_ref);
+      }
 
-      // Non-blocking Spotify oEmbed artwork fetch for CSV/URL imported tracks missing album art.
+      // Non-blocking Spotify oEmbed artwork fetch for CSV/URL imported tracks missing album art
+      // (skipped on cellular when Data Saver or Wi-Fi Only background mode is enabled).
+      const deferBgOnCellular =
+        connectionTypeRef.current === 'cellular' &&
+        (isCellularSaverActiveRef.current || wifiOnlyBackgroundRef.current);
       if (
         !isOfflineModeRef.current &&
+        !deferBgOnCellular &&
         LumeCore.isAvailable() &&
         'Spotify' in track.source &&
         (!track.artwork_ref ||
@@ -680,6 +764,17 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       }
 
       try {
+        // Guarantee Rust YTM provider uses the effective quality tier before resolving streams
+        // (eliminates cold-start & Wi-Fi <-> Cellular transition race conditions).
+        const desiredQuality = effectiveAudioQualityRef.current;
+        if (appliedAudioQualityRef.current !== desiredQuality) {
+          await LumeCore.setAudioQuality(desiredQuality)
+            .then(() => {
+              appliedAudioQualityRef.current = desiredQuality;
+            })
+            .catch(() => {});
+        }
+
         let resolved: PlayableStreamDto;
         const cached = !forceRematch ? prefetchCacheRef.current.get(track.uid) : undefined;
         if (cached && cached.expiresAtMs > Date.now()) {
@@ -706,6 +801,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             )
           );
           void updateDynamicPalette(resolved.artwork_uri);
+        } else if (!hasLocalArtAlready) {
+          void updateDynamicPalette(effectiveArt);
         }
 
         const player = playerRef.current;
@@ -735,20 +832,26 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         persistSessionNow();
 
         // Best-effort history & lyrics fetch without blocking audio start.
+        // On cellular with Auto Data Saver ON, always defer lyrics (even for offline/local tracks
+        // that might miss SQLite cache or trigger legacy revalidation) until the Lyrics tab is opened.
         LumeCore.recordPlayHistory(track).catch(() => {});
-        setLyricsLoading(true);
-        LumeCore.fetchLyrics(track, false)
-          .then((data) => {
-            if (gen === loadGenRef.current) {
-              setLyrics(data);
-            }
-          })
-          .catch(() => {})
-          .finally(() => {
-            if (gen === loadGenRef.current) {
-              setLyricsLoading(false);
-            }
-          });
+        const shouldEagerFetchLyrics = !isCellularSaverActiveRef.current;
+        if (shouldEagerFetchLyrics) {
+          lyricsFetchedForGenRef.current = gen;
+          setLyricsLoading(true);
+          LumeCore.fetchLyrics(track, false)
+            .then((data) => {
+              if (gen === loadGenRef.current) {
+                setLyrics(data);
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (gen === loadGenRef.current) {
+                setLyricsLoading(false);
+              }
+            });
+        }
       } catch (err) {
         if (gen !== loadGenRef.current) return;
         setIsBuffering(false);
@@ -1048,8 +1151,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         const parsed: AudioQuality =
           val === 'low' || val === 'high' || val === 'standard' ? val : 'standard';
         setAudioQualityState(parsed);
-        if (LumeCore.isAvailable()) {
-          void LumeCore.setAudioQuality(parsed).catch(() => {});
+      })
+      .catch(() => {});
+
+    SecureStore.getItemAsync(KEY_AUTO_CELLULAR_SAVER)
+      .then((val) => {
+        if (mounted && val === '0') {
+          setAutoCellularDataSaverState(false);
         }
       })
       .catch(() => {});
@@ -1128,10 +1236,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       publishProgress(clampedPos, effectiveDurationRef.current);
 
       // Deferred next-track stream prefetch (matching Desktop's zero-delay Next track).
+      // Skipped automatically on cellular when Auto Data Saver is active to save InnerTube JSON traffic.
       const prefetchThreshold =
         effectiveDur > 0 ? Math.min(PREFETCH_MIN_PLAYED_MS, effectiveDur * 0.25) : PREFETCH_MIN_PLAYED_MS;
       if (
         !isOfflineModeRef.current &&
+        !isCellularSaverActiveRef.current &&
         status.playing &&
         clampedPos >= prefetchThreshold &&
         prefetchedForGenRef.current !== loadGenRef.current &&
@@ -1317,6 +1427,19 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     syncCloudPlaylistsNow,
     updateDynamicPalette,
   ]);
+
+  // Keep isolated cellular-saver store & Rust YTM audio quality in sync with Wi-Fi <-> Cellular state.
+  useEffect(() => {
+    publishCellularSaver(isCellularSaverActive);
+    prefetchCacheRef.current.clear();
+    if (LumeCore.isAvailable() && appliedAudioQualityRef.current !== effectiveAudioQuality) {
+      void LumeCore.setAudioQuality(effectiveAudioQuality)
+        .then(() => {
+          appliedAudioQualityRef.current = effectiveAudioQuality;
+        })
+        .catch(() => {});
+    }
+  }, [effectiveAudioQuality, isCellularSaverActive]);
 
   // Auto-backfill missing offline covers & dismiss offline notice as soon as connectivity returns;
   // automatically downgrade Smart Shuffle to normal Shuffle when connectivity drops.
@@ -1915,6 +2038,28 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     await refreshOfflineCache();
   }, [refreshOfflineCache]);
 
+  const ensureLyricsLoaded = useCallback(() => {
+    const track = currentTrackRef.current;
+    const gen = loadGenRef.current;
+    if (!track || !LumeCore.isAvailable() || lyricsFetchedForGenRef.current === gen) {
+      return;
+    }
+    lyricsFetchedForGenRef.current = gen;
+    setLyricsLoading(true);
+    LumeCore.fetchLyrics(track, false)
+      .then((data) => {
+        if (gen === loadGenRef.current) {
+          setLyrics(data);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (gen === loadGenRef.current) {
+          setLyricsLoading(false);
+        }
+      });
+  }, []);
+
   const refreshLyrics = useCallback(async () => {
     const track = currentTrackRef.current;
     if (!track || !LumeCore.isAvailable()) return;
@@ -1922,14 +2067,20 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       notifyOffline('Memuat ulang lirik membutuhkan koneksi internet.');
       return;
     }
+    const gen = loadGenRef.current;
+    lyricsFetchedForGenRef.current = gen;
     setLyricsLoading(true);
     try {
       const data = await LumeCore.fetchLyrics(track, true);
-      setLyrics(data);
+      if (gen === loadGenRef.current) {
+        setLyrics(data);
+      }
     } catch {
       // Ignore refresh failure.
     } finally {
-      setLyricsLoading(false);
+      if (gen === loadGenRef.current) {
+        setLyricsLoading(false);
+      }
     }
   }, [notifyOffline]);
 
@@ -1979,6 +2130,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       palette,
       dynamicThemeEnabled,
       audioQuality,
+      effectiveAudioQuality,
+      autoCellularDataSaver,
+      isCellularSaverActive,
       wifiOnlyBackground,
       menuTrack,
       menuTrackContext,
@@ -2012,8 +2166,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       refreshOfflineCache,
       backfillOfflineCoversNow,
       refreshLyrics,
+      ensureLyricsLoaded,
       setDynamicThemeEnabled,
       setAudioQuality,
+      setAutoCellularDataSaver,
       setWifiOnlyBackground,
       setManualOfflineMode,
       notifyOffline,
@@ -2057,6 +2213,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       palette,
       dynamicThemeEnabled,
       audioQuality,
+      effectiveAudioQuality,
+      autoCellularDataSaver,
+      isCellularSaverActive,
       wifiOnlyBackground,
       menuTrack,
       menuTrackContext,
@@ -2090,8 +2249,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       refreshOfflineCache,
       backfillOfflineCoversNow,
       refreshLyrics,
+      ensureLyricsLoaded,
       setDynamicThemeEnabled,
       setAudioQuality,
+      setAutoCellularDataSaver,
       setWifiOnlyBackground,
       setManualOfflineMode,
       notifyOffline,

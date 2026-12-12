@@ -9,6 +9,7 @@ aes-gcm.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 dirs.workspace = true
+flate2.workspace = true
 lofty.workspace = true
 lume-core.workspace = true
 lume-storage.workspace = true

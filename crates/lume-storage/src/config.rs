@@ -204,8 +204,10 @@ mod tests {
         let path = dir.path().join("config.toml");
 
         for quality in [AudioQuality::Low, AudioQuality::Standard, AudioQuality::High] {
-            let mut cfg = AppConfig::default();
-            cfg.audio_quality = quality;
+            let cfg = AppConfig {
+                audio_quality: quality,
+                ..Default::default()
+            };
             cfg.save(&path).unwrap();
             let reloaded = AppConfig::load_or_default(&path).unwrap();
             assert_eq!(reloaded.audio_quality, quality);

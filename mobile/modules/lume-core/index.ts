@@ -19,6 +19,7 @@ import type {
   SpotifyCatalogSearchResult,
   SpotifySyncSummaryDto,
   SpotifyTokenSet,
+  StreamCacheStatsDto,
   Track,
   YtmCatalogSearchResult,
 } from '../../src/types';
@@ -80,6 +81,8 @@ interface NativeLumeCoreModule {
     limit: number
   ): Promise<string>;
   setAudioQuality?(quality: string): Promise<void>;
+  streamCacheStats?(): Promise<string>;
+  clearStreamCache?(): Promise<void>;
   generateSyncCode?(relayUrl: string): Promise<string>;
   parseSyncCode?(syncCode: string): Promise<string>;
   syncPlaylistsCloud?(syncCode: string): Promise<string>;
@@ -378,6 +381,18 @@ export const LumeCore = {
   async setAudioQuality(quality: AudioQuality): Promise<void> {
     if (!native?.setAudioQuality) return;
     await native.setAudioQuality(quality);
+  },
+
+  async streamCacheStats(): Promise<StreamCacheStatsDto> {
+    if (!native?.streamCacheStats) {
+      return { track_count: 0, total_bytes: 0, max_bytes: 250 * 1024 * 1024 };
+    }
+    return JSON.parse(await native.streamCacheStats()) as StreamCacheStatsDto;
+  },
+
+  async clearStreamCache(): Promise<void> {
+    if (!native?.clearStreamCache) return;
+    await native.clearStreamCache();
   },
 
   async generateSyncCode(relayUrl: string): Promise<string> {

@@ -2,6 +2,7 @@ import React from 'react';
 import { Image, StyleSheet, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { usePlayer } from '../context/PlayerContext';
+import { optimizeArtworkUrl } from '../utils/artworkUrl';
 
 export const AmbientBackdrop = React.memo(function AmbientBackdrop({
   children,
@@ -9,7 +10,9 @@ export const AmbientBackdrop = React.memo(function AmbientBackdrop({
   children: React.ReactNode;
 }) {
   const { currentTrack, palette, dynamicThemeEnabled } = usePlayer();
-  const artworkUri = dynamicThemeEnabled ? currentTrack?.artwork_ref : null;
+  const artworkUri = dynamicThemeEnabled
+    ? optimizeArtworkUrl(currentTrack?.artwork_ref, { blurBackdrop: true }) || null
+    : null;
 
   return (
     <View style={styles.root}>
@@ -24,7 +27,7 @@ export const AmbientBackdrop = React.memo(function AmbientBackdrop({
           avoids stacking a redundant full-screen live GPU BlurView pass on every frame) */}
       {artworkUri ? (
         <Image
-          source={{ uri: artworkUri }}
+          source={{ uri: artworkUri, cache: 'force-cache' }}
           style={styles.artworkBackdrop}
           blurRadius={72}
           resizeMode="cover"

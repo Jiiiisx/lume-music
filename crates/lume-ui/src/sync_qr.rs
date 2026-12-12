@@ -49,8 +49,8 @@ mod tests {
         assert_eq!(w, h);
         assert!(w >= 160);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
-        let has_dark = rgba.chunks_exact(4).any(|px| px[0] < 32);
-        let has_light = rgba.chunks_exact(4).any(|px| px[0] > 240);
+        let has_dark = rgba.as_chunks::<4>().0.iter().any(|px| px[0] < 32);
+        let has_light = rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 240);
         assert!(has_dark && has_light);
     }
 }

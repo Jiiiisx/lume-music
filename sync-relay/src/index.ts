@@ -21,15 +21,34 @@ interface VaultRow {
 const MAX_BODY_BYTES = 1_572_864; // 1.5 MiB cap per vault payload
 const VAULT_ID_RE = /^[0-9a-f]{64}$/;
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>
+): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
+      ...extraHeaders,
     },
   });
+}
+
+function parseIfNoneMatchRev(header: string | null): number | null {
+  if (!header) return null;
+  for (const rawPart of header.split(",")) {
+    const cleaned = rawPart.trim().replace(/^W\//i, "").replace(/^"+|"+$/g, "").trim();
+    if (/^\d+$/.test(cleaned)) {
+      const parsed = Number.parseInt(cleaned, 10);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  return null;
 }
 
 function extractBearerToken(request: Request): string | null {
@@ -100,25 +119,57 @@ async function readBoundedText(request: Request, maxBytes: number): Promise<stri
   return new TextDecoder().decode(merged);
 }
 
-async function handleGetVault(env: Env, vaultId: string, tokenHash: string): Promise<Response> {
-  const row = await env.DB.prepare(
-    "SELECT vault_id, auth_hash, rev, updated_at, blob FROM vaults WHERE vault_id = ?1"
+async function handleGetVault(
+  request: Request,
+  env: Env,
+  vaultId: string,
+  tokenHash: string
+): Promise<Response> {
+  const meta = await env.DB.prepare(
+    "SELECT vault_id, auth_hash, rev, updated_at FROM vaults WHERE vault_id = ?1"
   )
     .bind(vaultId)
-    .first<VaultRow>();
+    .first<Omit<VaultRow, "blob">>();
+
+  if (!meta) {
+    return jsonResponse({ error: "not_found" }, 404);
+  }
+  if (!constantTimeHexEqual(meta.auth_hash, tokenHash)) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+
+  const etag = `"${meta.rev}"`;
+  const ifNoneMatchRev = parseIfNoneMatchRev(request.headers.get("If-None-Match"));
+  if (ifNoneMatchRev !== null && ifNoneMatchRev === meta.rev) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  }
+
+  const row = await env.DB.prepare(
+    "SELECT rev, updated_at, blob FROM vaults WHERE vault_id = ?1"
+  )
+    .bind(vaultId)
+    .first<Pick<VaultRow, "rev" | "updated_at" | "blob">>();
 
   if (!row) {
     return jsonResponse({ error: "not_found" }, 404);
   }
-  if (!constantTimeHexEqual(row.auth_hash, tokenHash)) {
-    return jsonResponse({ error: "unauthorized" }, 401);
-  }
 
-  return jsonResponse({
-    rev: row.rev,
-    updatedAt: row.updated_at,
-    blob: row.blob,
-  });
+  return jsonResponse(
+    {
+      rev: row.rev,
+      updatedAt: row.updated_at,
+      blob: row.blob,
+    },
+    200,
+    { ETag: `"${row.rev}"` }
+  );
 }
 
 async function handlePutVault(
@@ -161,7 +212,7 @@ async function handlePutVault(
       .run();
 
     if ((insertRes.meta.changes ?? 0) === 1) {
-      return jsonResponse({ rev: 1, updatedAt: nowMs }, 200);
+      return jsonResponse({ rev: 1, updatedAt: nowMs }, 200, { ETag: '"1"' });
     }
 
     // Vault already exists — verify token before returning 409 latest state.
@@ -205,7 +256,8 @@ async function handlePutVault(
     .run();
 
   if ((updateRes.meta.changes ?? 0) === 1) {
-    return jsonResponse({ rev: expectedRev + 1, updatedAt: nowMs }, 200);
+    const newRev = expectedRev + 1;
+    return jsonResponse({ rev: newRev, updatedAt: nowMs }, 200, { ETag: `"${newRev}"` });
   }
 
   const latest = await env.DB.prepare(
@@ -243,7 +295,7 @@ export default {
       const tokenHash = await sha256Hex(bearer);
 
       if (request.method === "GET") {
-        return await handleGetVault(env, vaultId, tokenHash);
+        return await handleGetVault(request, env, vaultId, tokenHash);
       }
       if (request.method === "PUT") {
         return await handlePutVault(request, env, vaultId, tokenHash);

@@ -654,6 +654,7 @@ fn handle_command(
                     guard.clear();
                 }
             }
+            spotify.clear_cache();
             true
         }
         AudioCommand::DisconnectSpotify => {

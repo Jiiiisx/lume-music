@@ -39,7 +39,7 @@ const VISIONOS_CLIENT_VERSION: &str = "0.1";
 /// (preferring M4A/AAC over WebM/Opus).
 pub const YT_DLP_FORMAT_SELECTOR: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio";
 pub const YT_DLP_FORMAT_SELECTOR_LOW: &str =
-    "bestaudio[ext=m4a][abr<=80]/bestaudio[acodec^=mp4a][abr<=80]/worstaudio[ext=m4a]/bestaudio[ext=m4a]/bestaudio";
+    "bestaudio[ext=m4a][abr<=96]/bestaudio[acodec^=mp4a][abr<=96]/worstaudio[ext=m4a]/bestaudio[ext=m4a]/bestaudio";
 pub const YT_DLP_FORMAT_SELECTOR_STANDARD: &str =
     "bestaudio[ext=m4a][abr<=160]/bestaudio[acodec^=mp4a][abr<=160]/bestaudio[ext=m4a]/bestaudio";
 
@@ -148,7 +148,7 @@ pub fn select_best_audio_stream_for_quality(
             }
         }
         AudioQuality::Low => {
-            let max_bps = quality.ytm_max_bitrate_bps().unwrap_or(72_000);
+            let max_bps = quality.ytm_max_bitrate_bps().unwrap_or(96_000);
             let within_cap: Vec<&AudioStreamCandidate> = eligible
                 .iter()
                 .copied()
@@ -159,7 +159,7 @@ pub fn select_best_audio_stream_for_quality(
                     .into_iter()
                     .max_by_key(|c| (c.is_m4a_aac, c.is_original_track, c.bitrate))
             } else {
-                // No <=72 kbps stream advertised: pick the lowest non-zero bitrate M4A/original.
+                // No <=96 kbps stream advertised: pick the lowest non-zero bitrate M4A/original.
                 eligible.into_iter().min_by_key(|c| {
                     (
                         !c.is_m4a_aac,
@@ -506,8 +506,10 @@ pub fn parse_innertube_audio_candidates(
         let is_m4a_aac = mime_lower.contains("audio/mp4") || mime_lower.contains("mp4a");
         let is_opus = mime_lower.contains("opus");
         let bitrate = fmt
-            .get("bitrate")
+            .get("averageBitrate")
             .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .or_else(|| fmt.get("bitrate").and_then(|v| v.as_u64()))
             .unwrap_or(0) as u32;
         let size = fmt
             .get("contentLength")

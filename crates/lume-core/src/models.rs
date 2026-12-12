@@ -347,7 +347,7 @@ impl AudioQuality {
     /// Optional bitrate ceiling (bps) for YouTube Music audio stream selection.
     pub fn ytm_max_bitrate_bps(self) -> Option<u32> {
         match self {
-            Self::Low => Some(72_000),
+            Self::Low => Some(96_000),
             Self::Standard => Some(160_000),
             Self::High => None,
         }
@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(AudioQuality::from_str_lossy("hemat"), AudioQuality::Low);
         assert_eq!(AudioQuality::from_str_lossy("high"), AudioQuality::High);
         assert_eq!(AudioQuality::from_str_lossy("unknown"), AudioQuality::Standard);
-        assert_eq!(AudioQuality::Low.ytm_max_bitrate_bps(), Some(72_000));
+        assert_eq!(AudioQuality::Low.ytm_max_bitrate_bps(), Some(96_000));
         assert_eq!(AudioQuality::Standard.ytm_max_bitrate_bps(), Some(160_000));
         assert_eq!(AudioQuality::High.ytm_max_bitrate_bps(), None);
     }

@@ -14,10 +14,10 @@ use tokio::task::JoinHandle;
 /// 48 KiB holds ISO-BMFF `ftyp`/`moov`/`sidx` plus ~3 seconds of 128 kbps AAC audio for fast start.
 pub const DEFAULT_PREBUFFER_BYTES: u64 = 48 * 1024;
 
-/// Maximum bytes buffered ahead of the audio reader's current position during chunked `Range`
-/// streaming (1 MiB ≈ 60-65 seconds of 128 kbps AAC). Keeps playback completely glitch-free while
-/// preventing fast track skips from downloading and discarding entire 4-5 MB tracks.
-pub const DEFAULT_READAHEAD_BYTES: u64 = 1024 * 1024;
+/// Maximum bytes buffered ahead of the audio reader's current position during progressive
+/// streaming (512 KiB ≈ 32-64 seconds of 64-128 kbps AAC). Keeps playback glitch-free while
+/// cutting wasted bandwidth in half when skipping tracks quickly.
+pub const DEFAULT_READAHEAD_BYTES: u64 = 512 * 1024;
 
 /// Default on-disk LRU cache budget for completed streamed audio files (300 MiB ≈ 65-80 songs).
 pub const DEFAULT_AUDIO_CACHE_MAX_BYTES: u64 = 300 * 1024 * 1024;
@@ -684,11 +684,36 @@ where
         .map(|len| len.min(prebuffer_bytes))
         .unwrap_or(prebuffer_bytes);
 
+    let mut downloaded_total = 0u64;
     loop {
         if state.is_cancelled() {
             drop(writer);
             let _ = std::fs::remove_file(&temp_path);
             return Ok(());
+        }
+
+        if on_ready.is_none() && downloaded_total > 0 {
+            if let Some(window) = max_readahead_bytes {
+                while !state.is_cancelled() && !state.is_full_download_requested() {
+                    let reader_pos = state.reader_pos();
+                    if downloaded_total < reader_pos.saturating_add(window) {
+                        break;
+                    }
+                    let notified = state.pacing_notified();
+                    if state.is_cancelled()
+                        || state.is_full_download_requested()
+                        || downloaded_total < state.reader_pos().saturating_add(window)
+                    {
+                        break;
+                    }
+                    notified.await;
+                }
+                if state.is_cancelled() {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Ok(());
+                }
+            }
         }
 
         match resp.chunk().await {
@@ -698,6 +723,7 @@ where
                         .write_all(&chunk)
                         .map_err(|e| format!("temp stream write failed: {e}"))?;
                     let downloaded = state.advance(chunk.len() as u64);
+                    downloaded_total = downloaded;
 
                     if downloaded >= target_prebuffer {
                         if let Some(cb) = on_ready.take() {
@@ -1130,6 +1156,30 @@ where
             drop(writer);
             let _ = std::fs::remove_file(&temp_path);
             return Ok(());
+        }
+
+        if on_ready.is_none() && downloaded > 0 {
+            let window = DEFAULT_READAHEAD_BYTES;
+            while !state.is_cancelled() && !state.is_full_download_requested() {
+                let reader_pos = state.reader_pos();
+                if downloaded < reader_pos.saturating_add(window) {
+                    break;
+                }
+                let notified = state.pacing_notified();
+                if state.is_cancelled()
+                    || state.is_full_download_requested()
+                    || downloaded < state.reader_pos().saturating_add(window)
+                {
+                    break;
+                }
+                notified.await;
+            }
+            if state.is_cancelled() {
+                let _ = child.kill().await;
+                drop(writer);
+                let _ = std::fs::remove_file(&temp_path);
+                return Ok(());
+            }
         }
 
         let n = stdout
