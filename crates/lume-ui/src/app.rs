@@ -2365,7 +2365,7 @@ impl LumeApp {
                 self.open_track_menu_uid = None;
                 self.smart_shuffle_request_id = self.smart_shuffle_request_id.wrapping_add(1);
                 self.smart_shuffle_loading = false;
-                if let Some(track) = self.queue.set_tracks(tracks, start_index).cloned() {
+                if let Some(track) = self.queue.set_tracks(tracks.to_vec(), start_index).cloned() {
                     let play_task = self.start_playing_track(track);
                     if self.queue.shuffle_mode() == ShuffleMode::Smart {
                         let smart_task = self.spawn_smart_shuffle_task(false);
@@ -2397,6 +2397,11 @@ impl LumeApp {
                     return self.start_playing_track(track);
                 }
                 self.status_toast = Some(format!("Added \"{title}\" to queue"));
+            }
+            Message::ToggleLikeFromList { tracks, index } => {
+                if let Some(track) = tracks.get(index).cloned() {
+                    return self.update_inner(Message::ToggleLike(track));
+                }
             }
             Message::ToggleLike(track) => {
                 let next_liked = !track.is_liked;

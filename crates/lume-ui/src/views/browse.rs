@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use iced::widget::{
     button, column, container, image, mouse_area, row, scrollable, space, text, text_input,
@@ -15,6 +17,7 @@ use crate::views::catalog::{
     build_search_tabs_bar, collect_filtered_artists, collect_filtered_playlists, view_album_detail,
     view_artist_profile, view_remote_playlist,
 };
+use crate::views::track_cache::{cached_sorted_playlist, cached_track_arc};
 use crate::views::{
     responsive_sidebar_width, show_track_album_column, show_track_source_column, ActiveNav,
     ChartRegion, Message, PlaylistSort, PlaylistSortField, SearchTab, SortDirection, SourceFilter,
@@ -88,6 +91,34 @@ pub fn matches_source_filter(source: &TrackSource, filter: SourceFilter) -> bool
     }
 }
 
+#[inline]
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+#[inline]
+fn cmp_artists_ci(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    fn artists_bytes(artists: &[String]) -> impl Iterator<Item = u8> + '_ {
+        let fallback: &[u8] = if artists.is_empty() {
+            b"Unknown Artist"
+        } else {
+            b""
+        };
+        fallback
+            .iter()
+            .copied()
+            .chain(artists.iter().enumerate().flat_map(|(i, s)| {
+                let sep: &[u8] = if i == 0 { b"" } else { b", " };
+                sep.iter().copied().chain(s.bytes())
+            }))
+    }
+    artists_bytes(a)
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(artists_bytes(b).map(|c| c.to_ascii_lowercase()))
+}
+
 /// Sorts playlist tracks according to `sort` while preserving each track's original DB `position`
 /// so delete/reorder mutations always target the exact underlying playlist row.
 pub fn sort_playlist_tracks<'a>(
@@ -105,30 +136,16 @@ pub fn sort_playlist_tracks<'a>(
         }
         PlaylistSortField::Title => {
             indexed.sort_by(|(ia, a), (ib, b)| {
-                let ord = a
-                    .title
-                    .to_ascii_lowercase()
-                    .cmp(&b.title.to_ascii_lowercase())
-                    .then_with(|| {
-                        a.artist_display()
-                            .to_ascii_lowercase()
-                            .cmp(&b.artist_display().to_ascii_lowercase())
-                    })
+                let ord = cmp_ascii_ci(&a.title, &b.title)
+                    .then_with(|| cmp_artists_ci(&a.artists, &b.artists))
                     .then_with(|| ia.cmp(ib));
                 if desc { ord.reverse() } else { ord }
             });
         }
         PlaylistSortField::Artist => {
             indexed.sort_by(|(ia, a), (ib, b)| {
-                let ord = a
-                    .artist_display()
-                    .to_ascii_lowercase()
-                    .cmp(&b.artist_display().to_ascii_lowercase())
-                    .then_with(|| {
-                        a.title
-                            .to_ascii_lowercase()
-                            .cmp(&b.title.to_ascii_lowercase())
-                    })
+                let ord = cmp_artists_ci(&a.artists, &b.artists)
+                    .then_with(|| cmp_ascii_ci(&a.title, &b.title))
                     .then_with(|| ia.cmp(ib));
                 if desc { ord.reverse() } else { ord }
             });
@@ -142,14 +159,8 @@ pub fn sort_playlist_tracks<'a>(
                     (true, false) => std::cmp::Ordering::Greater,
                     (false, true) => std::cmp::Ordering::Less,
                     _ => {
-                        let ord = alb_a
-                            .to_ascii_lowercase()
-                            .cmp(&alb_b.to_ascii_lowercase())
-                            .then_with(|| {
-                                a.title
-                                    .to_ascii_lowercase()
-                                    .cmp(&b.title.to_ascii_lowercase())
-                            })
+                        let ord = cmp_ascii_ci(alb_a, alb_b)
+                            .then_with(|| cmp_ascii_ci(&a.title, &b.title))
                             .then_with(|| ia.cmp(ib));
                         if desc { ord.reverse() } else { ord }
                     }
@@ -161,11 +172,7 @@ pub fn sort_playlist_tracks<'a>(
                 let ord = a
                     .duration_ms
                     .cmp(&b.duration_ms)
-                    .then_with(|| {
-                        a.title
-                            .to_ascii_lowercase()
-                            .cmp(&b.title.to_ascii_lowercase())
-                    })
+                    .then_with(|| cmp_ascii_ci(&a.title, &b.title))
                     .then_with(|| ia.cmp(ib));
                 if desc { ord.reverse() } else { ord }
             });
@@ -662,7 +669,7 @@ pub fn view_sidebar<'a>(
 
 fn build_hero_banner<'a>(
     props: &BrowseViewProps<'a>,
-    playlist_play_order: Option<&[Track]>,
+    hero_play_tracks: &Arc<[Track]>,
 ) -> Element<'a, Message> {
     let accent = props.accent;
     let total_tracks = props.visible_tracks.len();
@@ -714,7 +721,6 @@ fn build_hero_banner<'a>(
         };
 
         let mut actions = row![].spacing(8).align_y(Alignment::Center);
-        let hero_play_tracks = playlist_play_order.unwrap_or(props.visible_tracks);
         if !hero_play_tracks.is_empty() {
             actions = actions.push(
                 button(
@@ -731,7 +737,7 @@ fn build_hero_banner<'a>(
                 .padding([8, 16])
                 .style(primary_pill_button_style(props.accent))
                 .on_press(Message::PlayTrackList {
-                    tracks: hero_play_tracks.to_vec(),
+                    tracks: Arc::clone(hero_play_tracks),
                     start_index: 0,
                 }),
             );
@@ -929,7 +935,7 @@ fn build_hero_banner<'a>(
                 .padding([8, 16])
                 .style(primary_pill_button_style(props.accent))
                 .on_press(Message::PlayTrackList {
-                    tracks: props.visible_tracks.to_vec(),
+                    tracks: Arc::clone(hero_play_tracks),
                     start_index: 0,
                 }),
             )
@@ -1076,6 +1082,7 @@ fn home_history_card<'a>(
     props: &BrowseViewProps<'a>,
     track: &'a Track,
     idx: usize,
+    recent_tracks_arc: &Arc<[Track]>,
 ) -> Element<'a, Message> {
     let accent = props.accent;
     let is_active = props.active_track_uid == Some(track.uid.as_str());
@@ -1106,7 +1113,7 @@ fn home_history_card<'a>(
         .padding(10)
         .style(track_row_button_style(is_active, accent))
         .on_press(Message::PlayTrackList {
-            tracks: props.recent_tracks.to_vec(),
+            tracks: Arc::clone(recent_tracks_arc),
             start_index: idx,
         })
         .into()
@@ -1123,6 +1130,7 @@ fn build_home_chart_section<'a>(
 ) -> Element<'a, Message> {
     let accent = props.accent;
     let visible_limit = if expanded { tracks.len() } else { 8.min(tracks.len()) };
+    let tracks_arc = cached_track_arc(tracks);
 
     let mut header_actions = row![].spacing(8).align_y(Alignment::Center);
     if !tracks.is_empty() {
@@ -1141,7 +1149,7 @@ fn build_home_chart_section<'a>(
             .padding([6, 13])
             .style(primary_pill_button_style(accent))
             .on_press(Message::PlayTrackList {
-                tracks: tracks.to_vec(),
+                tracks: Arc::clone(&tracks_arc),
                 start_index: 0,
             }),
         );
@@ -1200,7 +1208,7 @@ fn build_home_chart_section<'a>(
     } else {
         let mut rows_col = column![].spacing(3);
         for (idx, track) in tracks.iter().take(visible_limit).enumerate() {
-            rows_col = rows_col.push(track_row(props, track, idx, idx, tracks));
+            rows_col = rows_col.push(track_row(props, track, idx, idx, &tracks_arc));
         }
         body = body.push(rows_col);
     }
@@ -1276,7 +1284,8 @@ fn build_home_content<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Message> {
     }
 
     if props.active_track.is_some() {
-        feed = feed.push(build_hero_banner(props, None));
+        let empty = cached_track_arc(&[]);
+        feed = feed.push(build_hero_banner(props, &empty));
     }
 
     // Quick Access: Your Playlists cards (responsive columns: 2 / 3 / 4)
@@ -1385,9 +1394,10 @@ fn build_home_content<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Message> {
         .padding([12, 6])
         .into()
     } else {
+        let recent_arc = cached_track_arc(props.recent_tracks);
         let mut cards_row = row![].spacing(10);
         for (orig_idx, track) in recent_filtered.into_iter().take(10) {
-            cards_row = cards_row.push(home_history_card(props, track, orig_idx));
+            cards_row = cards_row.push(home_history_card(props, track, orig_idx, &recent_arc));
         }
         scrollable(cards_row)
             .direction(scrollable::Direction::Horizontal(hidden_scrollbar()))
@@ -1520,35 +1530,29 @@ fn build_main_content<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Message> {
     };
 
     let is_playlist_view = matches!(props.nav, ActiveNav::Playlist(_));
-    let sorted_playlist_entries: Vec<(usize, &Track)> = if is_playlist_view {
-        sort_playlist_tracks(props.visible_tracks, props.playlist_sort)
-            .into_iter()
-            .filter(|(_, t)| matches_source_filter(&t.source, props.source_filter))
-            .collect()
+    let cached_playlist = if is_playlist_view {
+        Some(cached_sorted_playlist(
+            props.visible_tracks,
+            props.playlist_sort,
+            props.source_filter,
+        ))
     } else {
-        Vec::new()
+        None
     };
-    let sorted_playlist_tracks: Vec<Track> = if is_playlist_view {
-        sorted_playlist_entries
-            .iter()
-            .map(|(_, t)| (*t).clone())
-            .collect()
-    } else {
-        Vec::new()
+    let play_tracks_arc = match &cached_playlist {
+        Some(cached) => Arc::clone(&cached.tracks),
+        None => cached_track_arc(props.visible_tracks),
     };
 
-    let hero = build_hero_banner(
-        props,
-        is_playlist_view.then_some(sorted_playlist_tracks.as_slice()),
-    );
+    let hero = build_hero_banner(props, &play_tracks_arc);
 
     let grouped = if is_playlist_view {
         Vec::new()
     } else {
         group_tracks_by_source(props.visible_tracks, effective_filter)
     };
-    let displayed_count: usize = if is_playlist_view {
-        sorted_playlist_entries.len()
+    let displayed_count: usize = if let Some(cached) = &cached_playlist {
+        cached.orig_positions.len()
     } else {
         grouped.iter().map(|(_, items)| items.len()).sum()
     };
@@ -1764,14 +1768,17 @@ fn build_main_content<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Message> {
                 .width(Length::Fill)
                 .center_x(Length::Fill),
             );
-        } else if is_playlist_view {
-            for (display_idx, (orig_pos, track)) in sorted_playlist_entries.into_iter().enumerate() {
+        } else if let Some(cached) = &cached_playlist {
+            for (display_idx, &orig_pos) in cached.orig_positions.iter().enumerate() {
+                let Some(track) = props.visible_tracks.get(orig_pos) else {
+                    continue;
+                };
                 track_list = track_list.push(track_row(
                     props,
                     track,
                     display_idx,
                     orig_pos,
-                    &sorted_playlist_tracks,
+                    &cached.tracks,
                 ));
             }
         } else if displayed_count > 0 {
@@ -1786,6 +1793,11 @@ fn build_main_content<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Message> {
                     .padding([6, 6]),
                 );
             }
+            let mut uid_to_idx: HashMap<&str, usize> =
+                HashMap::with_capacity(props.visible_tracks.len());
+            for (i, t) in props.visible_tracks.iter().enumerate() {
+                uid_to_idx.entry(t.uid.as_str()).or_insert(i);
+            }
             for (section_title, items) in grouped {
                 if effective_filter == SourceFilter::All {
                     track_list = track_list.push(
@@ -1793,17 +1805,13 @@ fn build_main_content<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Message> {
                     );
                 }
                 for track in items {
-                    let global_idx = props
-                        .visible_tracks
-                        .iter()
-                        .position(|t| t.uid == track.uid)
-                        .unwrap_or(0);
+                    let global_idx = uid_to_idx.get(track.uid.as_str()).copied().unwrap_or(0);
                     track_list = track_list.push(track_row(
                         props,
                         track,
                         global_idx,
                         global_idx,
-                        props.visible_tracks,
+                        &play_tracks_arc,
                     ));
                 }
             }
@@ -1909,7 +1917,7 @@ pub(crate) fn track_row<'a>(
     track: &'a Track,
     index: usize,
     orig_playlist_pos: usize,
-    play_tracks: &[Track],
+    play_tracks: &Arc<[Track]>,
 ) -> Element<'a, Message> {
     let is_active = props.active_track_uid == Some(track.uid.as_str());
     let menu_open = props.open_track_menu_uid == Some(track.uid.as_str());
@@ -1919,7 +1927,7 @@ pub(crate) fn track_row<'a>(
         .and_then(|k| props.art_handles.get(k));
 
     let play_msg = Message::PlayTrackList {
-        tracks: play_tracks.to_vec(),
+        tracks: Arc::clone(play_tracks),
         start_index: index,
     };
 
@@ -1941,27 +1949,32 @@ pub(crate) fn track_row<'a>(
             .into()
     };
 
-    let primary_artist = track
+    let primary_artist: &str = track
         .artists
         .first()
-        .cloned()
-        .unwrap_or_else(|| track.artist_display());
+        .map(String::as_str)
+        .unwrap_or("Unknown Artist");
+    let artist_display: Cow<'a, str> = match track.artists.as_slice() {
+        [] => Cow::Borrowed("Unknown Artist"),
+        [single] => Cow::Borrowed(single.as_str()),
+        _ => Cow::Owned(track.artist_display()),
+    };
     let artist_el: Element<'a, Message> = if primary_artist.eq_ignore_ascii_case("unknown artist") {
-        text(track.artist_display())
+        text(artist_display)
             .size(11)
             .color(TEXT_SECONDARY)
             .wrapping(text::Wrapping::None)
             .into()
     } else {
         button(
-            text(track.artist_display())
+            text(artist_display)
                 .size(11)
                 .wrapping(text::Wrapping::None),
         )
         .padding([0, 0])
         .style(artist_link_button_style(props.accent))
         .on_press(Message::OpenArtistByName {
-            name: primary_artist.clone(),
+            name: primary_artist.to_string(),
             source_hint: track.source.clone(),
         })
         .into()
@@ -2079,7 +2092,10 @@ pub(crate) fn track_row<'a>(
             button(heart_icon)
                 .padding([6, 7])
                 .style(ghost_button_style)
-                .on_press(Message::ToggleLike(track.clone())),
+                .on_press(Message::ToggleLikeFromList {
+                    tracks: Arc::clone(play_tracks),
+                    index,
+                }),
             button(icon_more(15.0, ICON_MUTED))
                 .padding([6, 7])
                 .style(ghost_button_style)
@@ -2114,7 +2130,7 @@ pub(crate) fn track_row<'a>(
                 .padding([6, 12])
                 .style(glass_button_style(false, props.accent))
                 .on_press(Message::OpenArtistByName {
-                    name: primary_artist,
+                    name: primary_artist.to_string(),
                     source_hint: track.source.clone(),
                 }),
         );
@@ -2336,5 +2352,35 @@ mod tests {
             .map(|(orig, _)| orig)
             .collect();
         assert_eq!(by_dur, vec![1, 2, 0]); // 187s, 200s, 266s
+    }
+
+    #[test]
+    fn zero_alloc_artist_cmp_matches_joined_lowercase() {
+        let cases: &[&[&str]] = &[
+            &[],
+            &["Unknown Artist"],
+            &["Coldplay"],
+            &["coldplay", "BTS"],
+            &["Coldplay", "bTs"],
+            &["Alpha", "Beta"],
+            &["Alpha, Beta"],
+        ];
+        for a in cases {
+            let va: Vec<String> = a.iter().map(|s| (*s).to_string()).collect();
+            let da = if va.is_empty() {
+                "unknown artist".to_string()
+            } else {
+                va.join(", ").to_ascii_lowercase()
+            };
+            for b in cases {
+                let vb: Vec<String> = b.iter().map(|s| (*s).to_string()).collect();
+                let db = if vb.is_empty() {
+                    "unknown artist".to_string()
+                } else {
+                    vb.join(", ").to_ascii_lowercase()
+                };
+                assert_eq!(cmp_artists_ci(&va, &vb), da.cmp(&db));
+            }
+        }
     }
 }

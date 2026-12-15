@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Background, Color, Element, Length};
 use lume_core::{
@@ -6,6 +8,7 @@ use lume_core::{
 
 use crate::theme::{AccentTheme, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD};
 use crate::views::browse::{track_row, BrowseViewProps};
+use crate::views::track_cache::cached_track_arc;
 use crate::views::{
     responsive_grid_columns, responsive_sidebar_width, show_track_album_column,
     show_track_source_column, ActiveNav, Message, SearchTab, SourceFilter,
@@ -648,6 +651,7 @@ pub fn view_artist_profile<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Messa
             );
         }
 
+        let top_tracks_arc = cached_track_arc(&profile.top_tracks);
         let mut hero_actions = row![].spacing(8).align_y(Alignment::Center);
         if !profile.top_tracks.is_empty() {
             hero_actions = hero_actions.push(
@@ -665,7 +669,7 @@ pub fn view_artist_profile<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Messa
                 .padding([8, 16])
                 .style(primary_pill_button_style(accent))
                 .on_press(Message::PlayTrackList {
-                    tracks: profile.top_tracks.clone(),
+                    tracks: Arc::clone(&top_tracks_arc),
                     start_index: 0,
                 }),
             );
@@ -721,7 +725,7 @@ pub fn view_artist_profile<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Messa
 
             let mut tracks_col = column![].spacing(3);
             for (idx, track) in profile.top_tracks.iter().take(show_count).enumerate() {
-                tracks_col = tracks_col.push(track_row(props, track, idx, idx, &profile.top_tracks));
+                tracks_col = tracks_col.push(track_row(props, track, idx, idx, &top_tracks_arc));
             }
             feed = feed.push(
                 container(column![header, tracks_col].spacing(10))
@@ -891,6 +895,7 @@ pub fn view_album_detail<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Message
             space().height(0).into()
         };
 
+        let album_tracks_arc = cached_track_arc(&album.tracks);
         let play_btn: Element<'a, Message> = if !album.tracks.is_empty() {
             button(
                 row![
@@ -906,7 +911,7 @@ pub fn view_album_detail<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Message
             .padding([8, 16])
             .style(primary_pill_button_style(accent))
             .on_press(Message::PlayTrackList {
-                tracks: album.tracks.clone(),
+                tracks: Arc::clone(&album_tracks_arc),
                 start_index: 0,
             })
             .into()
@@ -949,7 +954,7 @@ pub fn view_album_detail<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Message
 
         let mut list = column![].spacing(3);
         for (idx, track) in album.tracks.iter().enumerate() {
-            list = list.push(track_row(props, track, idx, idx, &album.tracks));
+            list = list.push(track_row(props, track, idx, idx, &album_tracks_arc));
         }
         feed = feed.push(
             container(list)
@@ -1039,6 +1044,7 @@ pub fn view_remote_playlist<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Mess
             .unwrap_or_default();
         let meta_line = format!("{owner_part}{} songs • {total_mins} min", pl.tracks.len());
 
+        let pl_tracks_arc = cached_track_arc(&pl.tracks);
         let mut actions = row![].spacing(8).align_y(Alignment::Center);
         if !pl.tracks.is_empty() {
             actions = actions.push(
@@ -1056,7 +1062,7 @@ pub fn view_remote_playlist<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Mess
                 .padding([8, 16])
                 .style(primary_pill_button_style(accent))
                 .on_press(Message::PlayTrackList {
-                    tracks: pl.tracks.clone(),
+                    tracks: Arc::clone(&pl_tracks_arc),
                     start_index: 0,
                 }),
             );
@@ -1193,7 +1199,7 @@ pub fn view_remote_playlist<'a>(props: &BrowseViewProps<'a>) -> Element<'a, Mess
 
         let mut list = column![header_row].spacing(3);
         for (idx, track) in pl.tracks.iter().enumerate() {
-            list = list.push(track_row(props, track, idx, idx, &pl.tracks));
+            list = list.push(track_row(props, track, idx, idx, &pl_tracks_arc));
         }
         feed = feed.push(
             container(list)

@@ -14,6 +14,7 @@
 - **Artwork URL Downscaling:** `crates/lume-providers/src/spotify/importer.rs::compact_artwork_url` (Rust) & `mobile/src/utils/artworkUrl.ts::optimizeArtworkUrl` (Mobile — thumbnails, blur backdrops `96px`, cellular saver).
 - **Audio Quality & Stream Cache:** `lume_core::AudioQuality`, `lume_audio::stream::AudioStreamCache` (Desktop), `lume_ffi::stream_cache::{MobileAudioStreamCache, LocalStreamProxy}` (iOS).
 - **Mobile Reactive Selectors:** `usePlaybackProgress()` and `useCellularDataSaver()` (`useSyncExternalStore`) in `PlayerContext.tsx` — keep high-frequency / global flags isolated from list rows.
+- **Desktop Track List Cache:** `crates/lume-ui/src/views/track_cache.rs` (`cached_track_arc`, `cached_sorted_playlist`) — reuses `Arc<[Track]>` snapshots and sorted playlist indices across 100ms progress ticks and scroll redraws (`O(1)` per row).
 
 ## 3. State Boundaries & Invariants
 - **Permanent Offline Audio (`data_dir/offline/<sanitized_uid>.m4a`)** is strictly isolated from temporary **LRU Stream Caches (`cache_dir/stream_audio/`, `cache_dir/audio/`, `cache_dir/librespot/`)**. Clearing stream cache must NEVER touch offline downloads.

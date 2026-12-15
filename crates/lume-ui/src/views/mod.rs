@@ -5,6 +5,7 @@ pub mod player_bar;
 pub mod queue_drawer;
 pub mod settings;
 pub mod titlebar;
+pub mod track_cache;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -282,12 +283,16 @@ pub enum Message {
 
     // Playback & queue controls
     PlayTrackList {
-        tracks: Vec<Track>,
+        tracks: Arc<[Track]>,
         start_index: usize,
     },
     PlayNext(Track),
     AddToQueue(Track),
     ToggleLike(Track),
+    ToggleLikeFromList {
+        tracks: Arc<[Track]>,
+        index: usize,
+    },
     TogglePlayPause,
     NextTrack,
     PreviousTrack,
