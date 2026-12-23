@@ -34,7 +34,7 @@ concurrency:
 jobs:
   build-ios-ipa:
     name: Build Unsigned iOS IPA (${{ inputs.build_profile || 'release' }})
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 45
 
     steps:
