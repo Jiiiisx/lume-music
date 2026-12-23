@@ -4,13 +4,15 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use lume_core::AudioQuality;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
+
+use crate::mp4_fix::patch_fmp4_moov_durations_in_place;
 
 /// Default on-disk LRU budget for streamed audio cache on mobile (250 MiB ≈ 55–110 songs).
 /// Stored strictly inside `cache_dir` — completely isolated from permanent `offline_dir` downloads.
@@ -20,8 +22,23 @@ pub const DEFAULT_MOBILE_STREAM_CACHE_MAX_BYTES: u64 = 250 * 1024 * 1024;
 /// arrive in a single RTT and `AVPlayer` starts playback immediately.
 const PROXY_INITIAL_CHUNK_BYTES: u64 = 64 * 1024;
 
-/// Demand-driven upstream chunk size (256 KiB ≈ 16–32s of AAC audio) to cap wasted bytes on skip.
-const PROXY_FETCH_CHUNK_BYTES: u64 = 256 * 1024;
+/// Demand-driven upstream chunk sizes per quality tier to balance YouTube Range speed against
+/// wasted bytes when skipping tracks early on cellular connections.
+const PROXY_FETCH_CHUNK_LOW_BYTES: u64 = 128 * 1024;
+const PROXY_FETCH_CHUNK_STANDARD_BYTES: u64 = 192 * 1024;
+const PROXY_FETCH_CHUNK_HIGH_BYTES: u64 = 256 * 1024;
+
+/// Initial full-speed burst allowance (bytes) before read-ahead pacing kicks in (~25-40s of audio).
+const PACE_BURST_LOW_BYTES: u64 = 256 * 1024;
+const PACE_BURST_STANDARD_BYTES: u64 = 512 * 1024;
+const PACE_BURST_HIGH_BYTES: u64 = 768 * 1024;
+
+/// Steady-state upstream fetch rate (~2.7x-4x real-time bitrate) after initial burst:
+/// plenty of headroom for jittery mobile networks while preventing `AVPlayer` from downloading
+/// 100% of a song over `127.0.0.1` within the first 2 seconds when the user might skip.
+const PACE_RATE_LOW_BPS: u64 = 24 * 1024;
+const PACE_RATE_STANDARD_BPS: u64 = 44 * 1024;
+const PACE_RATE_HIGH_BPS: u64 = 88 * 1024;
 
 /// Socket write granularity (32 KiB) so TCP backpressure immediately halts upstream fetches
 /// when `AVPlayer` pauses or closes the stream.
@@ -29,6 +46,83 @@ const SOCKET_WRITE_SLICE_BYTES: usize = 32 * 1024;
 
 /// Maximum concurrent/recent proxy sessions kept alive in memory.
 const MAX_PROXY_SESSIONS: usize = 12;
+
+#[derive(Debug, Clone, Copy)]
+struct StreamPacingProfile {
+    chunk_bytes: u64,
+    burst_bytes: u64,
+    steady_bytes_per_sec: u64,
+}
+
+impl StreamPacingProfile {
+    fn for_quality(quality: AudioQuality) -> Self {
+        match quality {
+            AudioQuality::Low => Self {
+                chunk_bytes: PROXY_FETCH_CHUNK_LOW_BYTES,
+                burst_bytes: PACE_BURST_LOW_BYTES,
+                steady_bytes_per_sec: PACE_RATE_LOW_BPS,
+            },
+            AudioQuality::Standard => Self {
+                chunk_bytes: PROXY_FETCH_CHUNK_STANDARD_BYTES,
+                burst_bytes: PACE_BURST_STANDARD_BYTES,
+                steady_bytes_per_sec: PACE_RATE_STANDARD_BPS,
+            },
+            AudioQuality::High => Self {
+                chunk_bytes: PROXY_FETCH_CHUNK_HIGH_BYTES,
+                burst_bytes: PACE_BURST_HIGH_BYTES,
+                steady_bytes_per_sec: PACE_RATE_HIGH_BPS,
+            },
+        }
+    }
+}
+
+struct PaceState {
+    anchor_time: Instant,
+    fetched_since_anchor: u64,
+    last_fetched_end: u64,
+}
+
+impl PaceState {
+    fn new() -> Self {
+        Self {
+            anchor_time: Instant::now(),
+            fetched_since_anchor: 0,
+            last_fetched_end: 0,
+        }
+    }
+
+    /// Computes how long to wait before issuing the next upstream fetch at `pos`.
+    /// Resets the burst window automatically on large forward seeks so scrubbing stays instant.
+    fn delay_before_fetch(&mut self, pos: u64, profile: StreamPacingProfile) -> Duration {
+        let now = Instant::now();
+        // Forward seek beyond 2 chunks ahead of last fetch: grant a fresh burst for instant seek.
+        if pos > self.last_fetched_end.saturating_add(profile.chunk_bytes * 2) {
+            self.anchor_time = now;
+            self.fetched_since_anchor = 0;
+            return Duration::ZERO;
+        }
+        if self.fetched_since_anchor < profile.burst_bytes || profile.steady_bytes_per_sec == 0 {
+            return Duration::ZERO;
+        }
+        let elapsed_s = now.saturating_duration_since(self.anchor_time).as_secs_f64();
+        let allowed =
+            profile.burst_bytes as f64 + elapsed_s * (profile.steady_bytes_per_sec as f64);
+        let excess = (self.fetched_since_anchor as f64) - allowed;
+        if excess <= 0.0 {
+            Duration::ZERO
+        } else {
+            let secs = (excess / profile.steady_bytes_per_sec as f64).min(6.0);
+            Duration::from_secs_f64(secs)
+        }
+    }
+
+    fn record_fetched(&mut self, end_offset: u64, fetched_bytes: u64) {
+        self.fetched_since_anchor = self.fetched_since_anchor.saturating_add(fetched_bytes);
+        if end_offset > self.last_fetched_end {
+            self.last_fetched_end = end_offset;
+        }
+    }
+}
 
 const VISIONOS_PROXY_UA: &str =
     "com.google.ios.youtube/0.1 (RealityDevice14,1; U; CPU OS 17_0 like Mac OS X; en_US)";
@@ -148,6 +242,29 @@ impl MobileAudioStreamCache {
         }
         self.touch_stem(&stem);
         Some(path)
+    }
+
+    /// Resolves a cached audio file for playback while avoiding redundant downloads across
+    /// Wi-Fi <-> Cellular quality switches:
+    /// - `Low` (Data Saver) reuses any already-cached tier (`Low` -> `Standard` -> `High`) for 0 bytes.
+    /// - `Standard` reuses `Standard` -> `High`.
+    /// - `High` requires `High`.
+    pub fn get_path_for_playback(
+        &mut self,
+        track_uid: &str,
+        requested: AudioQuality,
+    ) -> Option<PathBuf> {
+        let candidates: &[AudioQuality] = match requested {
+            AudioQuality::Low => &[AudioQuality::Low, AudioQuality::Standard, AudioQuality::High],
+            AudioQuality::Standard => &[AudioQuality::Standard, AudioQuality::High],
+            AudioQuality::High => &[AudioQuality::High],
+        };
+        for &q in candidates {
+            if let Some(path) = self.get_path(track_uid, q) {
+                return Some(path);
+            }
+        }
+        None
     }
 
     pub fn promote_from_file(&mut self, cache_key: &str, src_path: &Path) -> io::Result<PathBuf> {
@@ -313,13 +430,15 @@ fn parse_http_range_header(raw: &str) -> Option<(u64, Option<u64>)> {
 
 struct ProxySession {
     cache_key: String,
-    remote_url: String,
+    remote_url: Mutex<String>,
     tmp_path: PathBuf,
     total_bytes: AtomicU64,
     mime_type: Mutex<String>,
     ranges: Mutex<Vec<(u64, u64)>>,
     fetch_lock: tokio::sync::Mutex<()>,
     promoted: AtomicBool,
+    pacing: StreamPacingProfile,
+    pace_state: Mutex<PaceState>,
 }
 
 impl Drop for ProxySession {
@@ -389,6 +508,8 @@ impl LocalStreamProxy {
     }
 
     /// Registers a remote stream URL and returns a local loopback URI (`http://127.0.0.1:<port>/stream/<token>.m4a`).
+    /// If a live session already exists for the same `(track_uid, quality)`, refreshes its upstream
+    /// URL and reuses its already-downloaded partial chunks so replays/resumes avoid re-downloading.
     pub fn register_stream(
         &self,
         track_uid: &str,
@@ -396,23 +517,44 @@ impl LocalStreamProxy {
         remote_url: String,
     ) -> String {
         let cache_key = stream_cache_key(track_uid, quality);
-        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let token = format!("s{seq}_{}", &fnv1a_64_hex(&cache_key)[..8]);
-        let tmp_path = self.tmp_dir.join(format!("proxy-{token}.tmp"));
         let total_hint = parse_url_clen(&remote_url).unwrap_or(0);
 
-        let session = Arc::new(ProxySession {
-            cache_key,
-            remote_url,
-            tmp_path,
-            total_bytes: AtomicU64::new(total_hint),
-            mime_type: Mutex::new("audio/mp4".to_string()),
-            ranges: Mutex::new(Vec::new()),
-            fetch_lock: tokio::sync::Mutex::new(()),
-            promoted: AtomicBool::new(false),
-        });
-
         if let (Ok(mut map), Ok(mut order)) = (self.sessions.lock(), self.session_order.lock()) {
+            if let Some((existing_tok, existing_sess)) =
+                map.iter().find(|(_, s)| s.cache_key == cache_key)
+            {
+                let reuse_tok = existing_tok.clone();
+                if let Ok(mut u) = existing_sess.remote_url.lock() {
+                    *u = remote_url;
+                }
+                if total_hint > 0 && existing_sess.total_bytes.load(Ordering::Acquire) == 0 {
+                    existing_sess.total_bytes.store(total_hint, Ordering::Release);
+                }
+                if let Ok(mut ps) = existing_sess.pace_state.lock() {
+                    *ps = PaceState::new();
+                }
+                order.retain(|t| t != &reuse_tok);
+                order.push_back(reuse_tok.clone());
+                return format!("http://127.0.0.1:{}/stream/{reuse_tok}.m4a", self.port);
+            }
+
+            let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+            let token = format!("s{seq}_{}", &fnv1a_64_hex(&cache_key)[..8]);
+            let tmp_path = self.tmp_dir.join(format!("proxy-{token}.tmp"));
+
+            let session = Arc::new(ProxySession {
+                cache_key,
+                remote_url: Mutex::new(remote_url),
+                tmp_path,
+                total_bytes: AtomicU64::new(total_hint),
+                mime_type: Mutex::new("audio/mp4".to_string()),
+                ranges: Mutex::new(Vec::new()),
+                fetch_lock: tokio::sync::Mutex::new(()),
+                promoted: AtomicBool::new(false),
+                pacing: StreamPacingProfile::for_quality(quality),
+                pace_state: Mutex::new(PaceState::new()),
+            });
+
             map.insert(token.clone(), session);
             order.push_back(token.clone());
             while order.len() > MAX_PROXY_SESSIONS {
@@ -420,8 +562,11 @@ impl LocalStreamProxy {
                     map.remove(&old_tok);
                 }
             }
+            return format!("http://127.0.0.1:{}/stream/{token}.m4a", self.port);
         }
 
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = format!("s{seq}_{}", &fnv1a_64_hex(&cache_key)[..8]);
         format!("http://127.0.0.1:{}/stream/{token}.m4a", self.port)
     }
 
@@ -509,11 +654,16 @@ async fn fetch_upstream_range(
 
     let end_inclusive = start + max_len - 1;
     let range_hdr = format!("bytes={start}-{end_inclusive}");
+    let remote_url = session
+        .remote_url
+        .lock()
+        .map(|u| u.clone())
+        .unwrap_or_default();
 
     let mut last_err = String::new();
     for attempt in 0..2_u32 {
         let req = http
-            .get(&session.remote_url)
+            .get(&remote_url)
             .header(reqwest::header::USER_AGENT, VISIONOS_PROXY_UA)
             .header(reqwest::header::RANGE, &range_hdr);
 
@@ -567,13 +717,22 @@ async fn fetch_upstream_range(
                         };
                         let bytes_len = bytes.len() as u64;
                         let tmp_path = session.tmp_path.clone();
-                        let bytes_vec = bytes.to_vec();
+                        let mut bytes_vec = bytes.to_vec();
+                        if write_offset == 0 {
+                            // Fix YouTube DASH fMP4 `moov` durations in place so Apple AVPlayer
+                            // and the iOS Lock Screen show the true duration instead of 2x.
+                            patch_fmp4_moov_durations_in_place(&mut bytes_vec);
+                        }
                         tokio::task::spawn_blocking(move || {
                             write_chunk_to_file(&tmp_path, write_offset, &bytes_vec)
                         })
                         .await
                         .map_err(|e| e.to_string())?
                         .map_err(|e| e.to_string())?;
+
+                        if let Ok(mut ps) = session.pace_state.lock() {
+                            ps.record_fetched(write_offset + bytes_len, bytes_len);
+                        }
 
                         if status == reqwest::StatusCode::OK
                             && session.total_bytes.load(Ordering::Acquire) == 0
@@ -616,6 +775,37 @@ async fn fetch_upstream_range(
     }
 
     Err(last_err)
+}
+
+/// Waits up to `wait` before issuing the next upstream fetch, aborting immediately if
+/// `AVPlayer` closes the local TCP connection (e.g. user skipped or switched tracks).
+async fn wait_for_pace_or_disconnect(socket: &mut TcpStream, wait: Duration) -> bool {
+    if wait.is_zero() {
+        return true;
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut probe = [0u8; 1];
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let remaining = deadline - now;
+        tokio::select! {
+            _ = tokio::time::sleep(remaining) => return true,
+            ready = socket.readable() => {
+                match ready {
+                    Ok(()) => match socket.try_read(&mut probe) {
+                        Ok(0) => return false,
+                        Ok(_) => continue,
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(_) => return false,
+                    },
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
 }
 
 async fn handle_proxy_connection(
@@ -773,11 +963,20 @@ async fn handle_proxy_connection(
         let avail_end = match cached_avail_end {
             Some(e) => e,
             None => {
-                // Warm 64 KiB on initial byte-0 probe (`bytes=0-1`), 256 KiB on playback reads.
+                let pace_wait = session
+                    .pace_state
+                    .lock()
+                    .map(|mut ps| ps.delay_before_fetch(pos, session.pacing))
+                    .unwrap_or(Duration::ZERO);
+                if !wait_for_pace_or_disconnect(&mut socket, pace_wait).await {
+                    return Ok(());
+                }
+
+                // Warm 64 KiB on initial byte-0 probe (`bytes=0-1`), quality-sized chunks on playback reads.
                 let fetch_len = if pos == 0 && content_len <= PROXY_INITIAL_CHUNK_BYTES {
                     PROXY_INITIAL_CHUNK_BYTES
                 } else {
-                    PROXY_FETCH_CHUNK_BYTES
+                    session.pacing.chunk_bytes
                 };
                 match fetch_upstream_range(&http, &session, &cache, pos, fetch_len).await {
                     Ok(got) if got > 0 => pos + got,
@@ -869,7 +1068,7 @@ mod tests {
     #[tokio::test]
     async fn local_stream_proxy_serves_ranges_dedups_and_promotes_completed_track() {
         let dir = TempDir::new().unwrap();
-        let payload: Vec<u8> = (0..(PROXY_FETCH_CHUNK_BYTES as usize + 30_000))
+        let payload: Vec<u8> = (0..(PROXY_FETCH_CHUNK_LOW_BYTES as usize + 30_000))
             .map(|i| (i % 251) as u8)
             .collect();
         let total = payload.len();
@@ -966,6 +1165,55 @@ mod tests {
         assert!(cached_path.is_some());
         assert_eq!(std::fs::read(cached_path.unwrap()).unwrap(), payload);
 
+        // 4. Registering the same (uid, quality) reuses the active session token.
+        let reused_url = proxy.register_stream(
+            "ytm:proxy_test",
+            AudioQuality::Low,
+            format!("http://{upstream_addr}/videoplayback?clen={total}"),
+        );
+        assert_eq!(reused_url, proxy_url);
+
         upstream_task.abort();
+    }
+
+    #[test]
+    fn cross_quality_cache_reuse_avoids_cellular_redownload() {
+        let dir = TempDir::new().unwrap();
+        let mut cache = MobileAudioStreamCache::new(dir.path().join("audio"), 1024 * 1024);
+
+        let src = dir.path().join("std.tmp");
+        std::fs::write(&src, vec![7u8; 128]).unwrap();
+        let std_key = stream_cache_key("ytm:song1", AudioQuality::Standard);
+        cache.promote_from_file(&std_key, &src).unwrap();
+
+        // Cellular Data Saver (`Low`) reuses cached `Standard` audio with 0 network bytes.
+        assert!(cache
+            .get_path_for_playback("ytm:song1", AudioQuality::Low)
+            .is_some());
+        assert!(cache
+            .get_path_for_playback("ytm:song1", AudioQuality::Standard)
+            .is_some());
+        // `High` does not silently downgrade to `Standard`.
+        assert!(cache
+            .get_path_for_playback("ytm:song1", AudioQuality::High)
+            .is_none());
+    }
+
+    #[test]
+    fn pace_state_grants_initial_burst_paces_excess_and_resets_on_seek() {
+        let profile = StreamPacingProfile::for_quality(AudioQuality::Low);
+        let mut pace = PaceState::new();
+
+        // Within initial burst: zero wait.
+        assert_eq!(pace.delay_before_fetch(0, profile), Duration::ZERO);
+        pace.record_fetched(profile.burst_bytes, profile.burst_bytes);
+
+        // Exceeding burst immediately: non-zero wait.
+        pace.record_fetched(profile.burst_bytes + 64 * 1024, 64 * 1024);
+        assert!(pace.delay_before_fetch(profile.burst_bytes + 64 * 1024, profile) > Duration::ZERO);
+
+        // Forward seek > 2 chunks ahead: resets burst for instant seek.
+        let seek_pos = profile.burst_bytes + 64 * 1024 + profile.chunk_bytes * 3;
+        assert_eq!(pace.delay_before_fetch(seek_pos, profile), Duration::ZERO);
     }
 }

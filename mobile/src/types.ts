@@ -146,6 +146,10 @@ export type NetworkConnectionType = 'wifi' | 'cellular' | 'wired' | 'other' | 'n
 export interface NetworkStatusDto {
   isOffline: boolean;
   connectionType: NetworkConnectionType;
+  /** True on cellular OR metered Wi-Fi such as Personal Hotspot tethering. */
+  isExpensive?: boolean;
+  /** True when iOS Low Data Mode is enabled on the active interface. */
+  isConstrained?: boolean;
   ready?: boolean;
 }
 

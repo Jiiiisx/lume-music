@@ -32,6 +32,7 @@ import {
   type Track,
   trackArtistDisplay,
 } from '../types';
+import { optimizeArtworkUrl } from '../utils/artworkUrl';
 import {
   countUpcomingSmartTracks,
   interleaveSmartRecommendations,
@@ -298,8 +299,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const snap = LumeCore.getNetworkStatus();
     return snap.connectionType ?? 'unknown';
   });
+  const [isMeteredNetwork, setIsMeteredNetwork] = useState<boolean>(() => {
+    const snap = LumeCore.getNetworkStatus();
+    return Boolean(
+      snap.connectionType === 'cellular' || snap.isExpensive || snap.isConstrained
+    );
+  });
   const connectionTypeRef = useRef<NetworkConnectionType>(connectionType);
   connectionTypeRef.current = connectionType;
+  const isMeteredNetworkRef = useRef<boolean>(isMeteredNetwork);
+  isMeteredNetworkRef.current = isMeteredNetwork;
   const [manualOfflineMode, setManualOfflineModeState] = useState(false);
   const [audioQuality, setAudioQualityState] = useState<AudioQuality>('standard');
   const [autoCellularDataSaver, setAutoCellularDataSaverState] = useState(true);
@@ -312,8 +321,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const isOfflineMode = isDeviceOffline || manualOfflineMode;
   const isOfflineModeRef = useRef(isOfflineMode);
   isOfflineModeRef.current = isOfflineMode;
-  const isCellularSaverActive =
-    !isOfflineMode && autoCellularDataSaver && connectionType === 'cellular';
+  const isCellularSaverActive = !isOfflineMode && autoCellularDataSaver && isMeteredNetwork;
   const isCellularSaverActiveRef = useRef(isCellularSaverActive);
   isCellularSaverActiveRef.current = isCellularSaverActive;
   const effectiveAudioQuality: AudioQuality = isCellularSaverActive ? 'low' : audioQuality;
@@ -559,7 +567,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
   const backfillOfflineCoversNow = useCallback(async (isAuto = false) => {
     if (!LumeCore.isAvailable() || backfillRunningRef.current) return;
-    if (isAuto && wifiOnlyBackgroundRef.current && connectionTypeRef.current === 'cellular') {
+    if (isAuto && wifiOnlyBackgroundRef.current && isMeteredNetworkRef.current) {
       return;
     }
     backfillRunningRef.current = true;
@@ -614,7 +622,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         silent &&
         mode === 'merge' &&
         wifiOnlyBackgroundRef.current &&
-        connectionTypeRef.current === 'cellular'
+        isMeteredNetworkRef.current
       ) {
         return null;
       }
@@ -710,7 +718,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       // Non-blocking Spotify oEmbed artwork fetch for CSV/URL imported tracks missing album art
       // (skipped on cellular when Data Saver or Wi-Fi Only background mode is enabled).
       const deferBgOnCellular =
-        connectionTypeRef.current === 'cellular' &&
+        isMeteredNetworkRef.current &&
         (isCellularSaverActiveRef.current || wifiOnlyBackgroundRef.current);
       if (
         !isOfflineModeRef.current &&
@@ -735,13 +743,18 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             void updateDynamicPalette(cover);
             const activePlayer = playerRef.current;
             if (activePlayer) {
+              const lockScreenArt =
+                optimizeArtworkUrl(cover, {
+                  targetPx: 256,
+                  dataSaver: isCellularSaverActiveRef.current,
+                }) || undefined;
               activePlayer.setActiveForLockScreen(
                 true,
                 {
                   title: enriched.title,
                   artist: trackArtistDisplay(enriched),
                   albumTitle: enriched.album ?? 'Lume Music',
-                  artworkUrl: cover,
+                  artworkUrl: lockScreenArt,
                 },
                 {
                   showNextTrack: true,
@@ -807,6 +820,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
         const player = playerRef.current;
         if (player) {
+          const lockScreenArt =
+            optimizeArtworkUrl(effectiveArt, {
+              targetPx: 256,
+              dataSaver: isCellularSaverActiveRef.current,
+            }) || undefined;
           player.replace({ uri: resolved.uri });
           player.setActiveForLockScreen(
             true,
@@ -815,7 +833,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
               artist: trackArtistDisplay(track),
               albumTitle:
                 track.album ?? (resolved.is_offline ? 'Offline Library' : 'Lume Music'),
-              artworkUrl: effectiveArt ?? undefined,
+              artworkUrl: lockScreenArt,
             },
             {
               showNextTrack: true,
@@ -1175,9 +1193,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       if (!mounted) return;
       const offline = Boolean(status.isOffline);
       const nextConn = status.connectionType ?? 'unknown';
+      const nextMetered = Boolean(
+        nextConn === 'cellular' || status.isExpensive || status.isConstrained
+      );
       connectionTypeRef.current = nextConn;
+      isMeteredNetworkRef.current = nextMetered;
       setIsDeviceOffline(offline);
       setConnectionType(nextConn);
+      setIsMeteredNetwork(nextMetered);
     });
 
     setAudioModeAsync({

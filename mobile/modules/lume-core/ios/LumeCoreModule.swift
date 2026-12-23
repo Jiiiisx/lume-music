@@ -17,6 +17,8 @@ public class LumeCoreModule: Module {
   private let networkLock = NSLock()
   private var lastIsOffline: Bool = false
   private var lastConnectionType: String = "unknown"
+  private var lastIsExpensive: Bool = false
+  private var lastIsConstrained: Bool = false
   private var hasNetworkSnapshot: Bool = false
 
   private func connectionType(from path: NWPath) -> String {
@@ -49,11 +51,19 @@ public class LumeCoreModule: Module {
       guard let self else { return }
       let offline = path.status != .satisfied
       let connType = self.connectionType(from: path)
+      let expensive = path.isExpensive
+      let constrained = path.isConstrained
 
       self.networkLock.lock()
-      let changed = !self.hasNetworkSnapshot || self.lastIsOffline != offline || self.lastConnectionType != connType
+      let changed = !self.hasNetworkSnapshot
+        || self.lastIsOffline != offline
+        || self.lastConnectionType != connType
+        || self.lastIsExpensive != expensive
+        || self.lastIsConstrained != constrained
       self.lastIsOffline = offline
       self.lastConnectionType = connType
+      self.lastIsExpensive = expensive
+      self.lastIsConstrained = constrained
       self.hasNetworkSnapshot = true
       self.networkLock.unlock()
 
@@ -62,6 +72,8 @@ public class LumeCoreModule: Module {
           self?.sendEvent("onNetworkStatusChange", [
             "isOffline": offline,
             "connectionType": connType,
+            "isExpensive": expensive,
+            "isConstrained": constrained,
             "ready": true,
           ])
         }
@@ -83,11 +95,15 @@ public class LumeCoreModule: Module {
     networkLock.lock()
     let offline = lastIsOffline
     let connType = lastConnectionType
+    let expensive = lastIsExpensive
+    let constrained = lastIsConstrained
     let ready = hasNetworkSnapshot
     networkLock.unlock()
     return [
       "isOffline": offline,
       "connectionType": connType,
+      "isExpensive": expensive,
+      "isConstrained": constrained,
       "ready": ready,
     ]
   }
@@ -180,6 +196,8 @@ public class LumeCoreModule: Module {
       self.networkLock.lock()
       let offline = self.lastIsOffline
       let connType = self.lastConnectionType
+      let expensive = self.lastIsExpensive
+      let constrained = self.lastIsConstrained
       let ready = self.hasNetworkSnapshot
       self.networkLock.unlock()
       if ready {
@@ -187,6 +205,8 @@ public class LumeCoreModule: Module {
           self?.sendEvent("onNetworkStatusChange", [
             "isOffline": offline,
             "connectionType": connType,
+            "isExpensive": expensive,
+            "isConstrained": constrained,
             "ready": true,
           ])
         }

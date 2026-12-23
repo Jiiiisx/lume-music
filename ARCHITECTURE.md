@@ -6,7 +6,7 @@
 - `crates/lume-providers/` — YouTube Music (`ytm.rs`: InnerTube `VISIONOS` + `rustypipe` + `yt-dlp`), Spotify (`spotify/`: PKCE, Web API, embed/CSV importer, YTM matcher), Local (`lofty`), Lyrics (`LyricsPlus` + `LRCLIB`), E2EE Cloud Sync (`sync.rs`: v2 gzip + AES-256-GCM + `If-None-Match` 304).
 - `crates/lume-audio/` — Desktop background audio worker (`engine.rs`), progressive HTTP/`yt-dlp` stream buffer with read-ahead pacing & 300 MiB LRU `AudioStreamCache` (`stream.rs`), native Spotify `librespot` with 300 MiB audio-only cache (`spotify.rs`).
 - `crates/lume-ui/` — Windows 11 desktop client (`iced 0.14`, `wgpu`, DirectComposition Acrylic, SMTC).
-- `crates/lume-ffi/` — UniFFI 0.28 mobile bridge (`lib.rs`) + iOS 250 MiB LRU stream cache & local `127.0.0.1` paced Range proxy (`stream_cache.rs`).
+- `crates/lume-ffi/` — UniFFI 0.28 mobile bridge (`lib.rs`), YouTube fMP4 `moov` duration healer (`mp4_fix.rs`), & iOS 250 MiB cross-quality LRU stream cache + paced `127.0.0.1` Range proxy (`stream_cache.rs`).
 - `mobile/` — Expo Router / React Native iOS app (`app/`, `src/context/PlayerContext.tsx`, `modules/lume-core/ios/LumeCoreModule.swift`).
 - `sync-relay/` — Cloudflare Workers + D1 zero-knowledge E2EE vault relay with `ETag` / `304 Not Modified` support.
 

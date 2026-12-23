@@ -1,3 +1,4 @@
+mod mp4_fix;
 mod stream_cache;
 
 use std::collections::{HashMap, HashSet};
@@ -529,6 +530,11 @@ async fn download_url_chunked_to_file(
             break;
         }
 
+        let mut bytes = bytes;
+        if offset == 0 {
+            mp4_fix::patch_fmp4_moov_durations_in_place(&mut bytes);
+        }
+
         file.write_all(&bytes)
             .map_err(|e| LumeFfiError::storage(format!("writing offline audio failed: {e}")))?;
         offset = offset.saturating_add(bytes.len() as u64);
@@ -851,6 +857,7 @@ impl LumeMobileCore {
                             );
                         }
                     }
+                    let _ = mp4_fix::patch_fmp4_file_in_place(&path);
                     return to_json(&PlayableStreamDto {
                         uri: to_file_uri(&path),
                         is_offline: true,
@@ -864,6 +871,7 @@ impl LumeMobileCore {
                 // a matching DB path, still play it cleanly offline.
                 let canonical = self.offline_audio_path(&track.uid);
                 if is_non_empty_file(&canonical) {
+                    let _ = mp4_fix::patch_fmp4_file_in_place(&canonical);
                     return to_json(&PlayableStreamDto {
                         uri: to_file_uri(&canonical),
                         is_offline: true,
@@ -892,8 +900,9 @@ impl LumeMobileCore {
                 .stream_cache
                 .lock()
                 .ok()
-                .and_then(|mut c| c.get_path(&track.uid, active_quality));
+                .and_then(|mut c| c.get_path_for_playback(&track.uid, active_quality));
             if let Some(cached_path) = cached_hit {
+                let _ = mp4_fix::patch_fmp4_file_in_place(&cached_path);
                 let source_used = match &track.source {
                     TrackSource::Spotify { .. } => PlaybackSourceUsed::YouTubeFallback,
                     TrackSource::YouTubeMusic { .. } => PlaybackSourceUsed::YouTubeDirect,
